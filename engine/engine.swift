@@ -5,8 +5,41 @@
 //   alive   插件隔几秒碰一下。超过 20 秒没人碰，说明插件不在了，这里自己退出，不留一个没人管的进程
 // 用法：engine --dir 目录        转到后台后立刻返回
 //       engine --dir 目录 --fg   留在前台，调试用
+//       engine --qr 文字         不放歌，只把文字编成二维码打出来
 import AVFoundation
+import CoreImage
 import Foundation
+
+// engine --qr 文字：把文字编成二维码，一行一行打出来，1 是黑格，0 是白格，四周不带留白。登录时窗格用它画二维码
+func printCode(_ text: String) -> Bool {
+  guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return false }
+  filter.setValue(text.data(using: .utf8), forKey: "inputMessage")
+  filter.setValue("L", forKey: "inputCorrectionLevel")
+  guard let image = filter.outputImage else { return false }
+  let w = Int(image.extent.width), h = Int(image.extent.height)
+  if w <= 0 || h <= 0 || w > 200 { return false }
+  var pixels = [UInt8](repeating: 255, count: w * h * 4)
+  CIContext(options: [.useSoftwareRenderer: true]).render(
+    image, toBitmap: &pixels, rowBytes: w * 4, bounds: image.extent, format: .RGBA8,
+    colorSpace: CGColorSpaceCreateDeviceRGB())
+  var rows: [[Bool]] = []
+  for y in 0..<h {
+    rows.append((0..<w).map { pixels[(y * w + $0) * 4] < 128 })
+  }
+  // 去掉四周全白的边，留白由画的那边加
+  while let first = rows.first, !first.contains(true) { rows.removeFirst() }
+  while let last = rows.last, !last.contains(true) { rows.removeLast() }
+  guard !rows.isEmpty else { return false }
+  let left = rows.map { $0.firstIndex(of: true) ?? w }.min() ?? 0
+  let right = rows.map { $0.lastIndex(of: true) ?? 0 }.max() ?? (w - 1)
+  for row in rows {
+    print(row[left...right].map { $0 ? "1" : "0" }.joined())
+  }
+  return true
+}
+if CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--qr" {
+  exit(printCode(CommandLine.arguments[2]) ? 0 : 1)
+}
 
 var dir = ""
 var foreground = false

@@ -2,8 +2,9 @@
 -- 并把这个目录软链成 ~/.config/rex/rexmusic。打开：rex block new felix.rexmusic.player
 --
 -- 文件：
---   api.lua            音乐从哪来：搜歌、排行榜、歌单、歌词、播放地址
+--   api.lua            音乐从哪来：搜歌、排行榜、歌单、歌词、播放地址；扫码登录和登录后的 cookie
 --   lyrics.lua         解析 LRC 歌词
+--   engine.lua         找到（第一次用时编出）后台那个小程序；登录用的二维码也是它算的
 --   player.lua         播放队列、音量、收藏；和后台播放进程说话。窗格关了音乐照样放
 --   view.lua           窗格 felix.rexmusic.player：菜单、歌词、进度条、按键
 --   engine/engine.swift 后台播放进程，第一次播放时用 swiftc 编出来

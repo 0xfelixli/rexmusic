@@ -1,6 +1,8 @@
--- 音乐从哪来：网易云音乐网页版用的那些不用登录的接口。搜歌、排行榜、歌单、歌词、播放地址都从这里取。
+-- 音乐从哪来：网易云音乐网页版用的那些接口。搜歌、排行榜、歌单、歌词、播放地址都从这里取，扫码登录也在这里。
 -- 每个函数成功返回结果，失败返回 nil 和一句给人看的原因。请求用 curl 发，等它的时间不算在回调的 1 秒限制里。
 -- 没登录能听的是免费的歌；会员专享的歌拿不到播放地址，播放器会跳过。
+
+local engine = require("rexmusic.engine")
 
 local settings = rex.settings or {}
 local BASE = ((settings.api or "https://music.163.com"):gsub("/+$", ""))
@@ -8,20 +10,63 @@ local UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (
 
 local A = {}
 
--- 可选：settings.cookie_file 指向一个你自己放的文件，里面是浏览器里登录后的 Cookie（一行）。
--- 有它就能拿到会员歌曲的地址。插件只读这个文件，不去别处找登录信息
-local cookie
-do
-  local path = settings.cookie_file
-  local file = path and io.open(path)
-  if file then
-    cookie = (file:read("*a") or ""):gsub("%s+$", "")
-    file:close()
-    if cookie == "" then cookie = nil end
-  end
+-- 登录有两种：
+--   扫码登录（view.lua 里的 Sign in）：服务发下来的 cookie 存在状态目录的 cookies.txt 里，只有自己能读，之后每个请求带上它。
+--   settings.cookie_file：指向一个你自己放的文件，里面是浏览器里登录后的 Cookie（一行）。设了它就只用它，
+--   登录、退出都不归这里管（A.fixed_session）。
+-- 插件只读这两个文件，不去别处找登录信息。A.user 是登录的人 { id, name }，没登录是 nil
+local JAR = engine.dir .. "/cookies.txt"
+
+local function read(path)
+  local file = path and io.open(path, "rb")
+  if not file then return "" end
+  local text = file:read("*a") or ""
+  file:close()
+  return text
 end
 
-A.signed_in = cookie ~= nil
+-- 52 位十六进制的随机设备号
+local function new_device()
+  local file = io.open("/dev/urandom", "rb")
+  local bytes = file and file:read(26) or ""
+  if file then file:close() end
+  return (bytes:gsub(".", function(c) return string.format("%02X", c:byte()) end))
+end
+
+local cookie = read(settings.cookie_file):gsub("%s+$", "")
+if cookie == "" then cookie = nil end
+A.fixed_session = cookie ~= nil
+
+-- 手上有没有登录凭据（不等于它还有效：那要问了服务才知道）
+function A.has_session()
+  return cookie ~= nil or read(JAR):find("\tMUSIC_U\t", 1, true) ~= nil
+end
+
+function A.signed_in()
+  return A.user ~= nil or cookie ~= nil
+end
+
+-- 第一次用之前先把 cookies.txt 备好：只让自己读写，并且带上 sDeviceId（一个随机的设备号，登录用的二维码里也要写它）。
+-- 不要加 os=pc：不加密的接口带上它会被服务当成有风险，拒绝（code -462）。
+-- 文件是 curl 的 cookie 格式，一行一个，用 tab 分开：域名、含不含子域名、路径、是否只走 https、过期时间、名字、值
+local device
+local function jar()
+  if device then return JAR end
+  engine.mkdir(engine.dir)
+  local text = read(JAR)
+  device = text:match("\tsDeviceId\t(%x+)")
+  if not device then
+    device = new_device()
+    local file = io.open(JAR, "a")
+    if file then
+      if text == "" then file:write("# Netscape HTTP Cookie File\n") end
+      file:write(table.concat({ BASE:match("//([^/:]+)"), "FALSE", "/", "FALSE", "2147483647", "sDeviceId", device }, "\t"), "\n")
+      file:close()
+    end
+  end
+  rex.exec({ "/bin/chmod", "600", JAR }, { timeout = 5 })
+  return JAR
+end
 
 local function enc(s)
   return (tostring(s):gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", c:byte()) end))
@@ -34,19 +79,34 @@ local function sid(n)
 end
 A.sid = sid
 
-local function get(path, params)
+-- any_code：服务回的 code 不是 200 也把内容交回去（扫码登录用 800 到 803 表示进度）
+local function get(path, params, any_code)
   local query = {}
   for _, p in ipairs(params or {}) do query[#query + 1] = enc(p[1]) .. "=" .. enc(p[2]) end
   local url = BASE .. path .. (#query > 0 and "?" .. table.concat(query, "&") or "")
   local argv = { "/usr/bin/curl", "-s", "-m", "12", "-A", UA, "-H", "Referer: https://music.163.com/" }
-  if cookie then argv[#argv + 1] = "-H" argv[#argv + 1] = "Cookie: " .. cookie end
+  if cookie then
+    argv[#argv + 1] = "-H"
+    argv[#argv + 1] = "Cookie: " .. cookie
+  else
+    local file = jar()
+    argv[#argv + 1] = "-b"
+    argv[#argv + 1] = file
+    argv[#argv + 1] = "-c"
+    argv[#argv + 1] = file
+  end
   argv[#argv + 1] = url
   local r, err = rex.exec(argv, { timeout = 15 })
   if not r then return nil, "Could not run curl: " .. tostring(err) end
   if not r.ok then return nil, "No answer from the music service (check the network)" end
   local ok, data = pcall(rex.json.decode, r.stdout or "")
   if not ok or type(data) ~= "table" then return nil, "The music service sent something unreadable" end
-  if data.code and data.code ~= 200 then return nil, "The music service refused the request (code " .. sid(data.code) .. ")" end
+  if data.code == 301 then
+    return nil, "This needs you to sign in" .. (A.user and " again: the sign-in has expired" or ""), 301
+  end
+  if data.code and data.code ~= 200 and not any_code then
+    return nil, "The music service refused the request (code " .. sid(data.code) .. ")"
+  end
   return data
 end
 
@@ -185,6 +245,70 @@ function A.lyric(id)
   if not d then return nil, err end
   local function text(x) return type(x) == "table" and type(x.lyric) == "string" and x.lyric or "" end
   return { lrc = text(d.lrc), tr = text(d.tlyric) }
+end
+
+-- ---------- 登录 ----------
+
+-- 要一个扫码登录用的 key。手机上的网易云音乐扫 A.qr_text(key) 编成的二维码
+function A.qr_key()
+  local d, err = get("/api/login/qrcode/unikey", { { "type", 1 } })
+  if not d then return nil, err end
+  if type(d.unikey) ~= "string" or d.unikey == "" then return nil, "The music service gave no sign-in code" end
+  return d.unikey
+end
+
+-- 二维码里写的登录链接。chainId 是新版 App 要的：没有它，手机扫了不会有任何反应。
+-- 它的样子是 v1_设备号_web_login_毫秒时间，设备号就是 cookie 里的 sDeviceId
+function A.qr_text(key)
+  jar()
+  return "https://music.163.com/login?codekey=" .. key
+    .. "&chainId=" .. string.format("v1_%s_web_login_%.0f", device, rex.time.now() * 1000)
+end
+
+-- 扫得怎么样了："waiting" 还没扫，"scanned" 扫了、等手机上点确认，"done" 登录好了（cookie 已经存下），"expired" 二维码过期了
+local QR = { [800] = "expired", [801] = "waiting", [802] = "scanned", [803] = "done" }
+function A.qr_check(key)
+  local d, err = get("/api/login/qrcode/client/login", { { "key", key }, { "type", 1 } }, true)
+  if not d then return nil, err end
+  return QR[d.code] or "waiting"
+end
+
+-- 现在登录的是谁：{ id, name }；没登录返回 false（问到了，但没有人）；没问到返回 nil 和原因
+function A.account()
+  local d, err = get("/api/nuser/account/get")
+  if not d then return nil, err end
+  local p = type(d.profile) == "table" and d.profile or nil
+  if not p or not p.userId then
+    A.user = nil
+    return false
+  end
+  A.user = { id = sid(p.userId), name = tostring(p.nickname or "you") }
+  return A.user
+end
+
+-- 退出：告诉服务这次登录作废，再把存的 cookie 删掉
+function A.sign_out()
+  if not cookie then
+    get("/api/logout")
+    os.remove(JAR)
+    device = nil
+  end
+  A.user = nil
+end
+
+-- 登录的人自己的歌单（建的和收藏的），第一个是「我喜欢的音乐」
+function A.my_playlists()
+  if not A.user then return nil, "Sign in first" end
+  local d, err, code = get("/api/user/playlist", { { "uid", A.user.id }, { "limit", 200 }, { "offset", 0 } })
+  if not d then return nil, err, code end
+  return playlists(d.playlist)
+end
+
+-- 每日推荐的歌，要登录
+function A.daily()
+  local d, err, code = get("/api/v3/discovery/recommend/songs")
+  if not d then return nil, err, code end
+  return tracks(type(d.data) == "table" and d.data.dailySongs or nil)
 end
 
 return A

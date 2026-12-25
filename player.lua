@@ -4,9 +4,8 @@
 local api = require("rexmusic.api")
 local lyrics = require("rexmusic.lyrics")
 
-local settings = rex.settings or {}
-local HOME = rex.fs.home_dir()
-local DIR = settings.state or (HOME .. "/.local/state/rexmusic")
+local engine = require("rexmusic.engine")
+local DIR, mkdir = engine.dir, engine.mkdir
 local IPC = DIR .. "/engine"
 local STATE = DIR .. "/state.json"
 
@@ -21,23 +20,23 @@ local P = {
   note = nil,              -- 要给人看的一句话（出错、跳过了哪首）
   views = {},              -- 开着的窗格，状态变了要重画
 }
-P.MODES = { "order", "loop", "one", "shuffle" }
+local MODES = { "order", "loop", "one", "shuffle" }
 
 local now = rex.time.now
 
 -- ---------- 存盘 ----------
 
+-- 一首歌只留这几样。来路不明的（状态文件被改过）缺了 id 或名字就不要
 local function slim(t)
-  return { id = t.id, name = t.name, artists = t.artists, album = t.album, dur = t.dur, fee = t.fee }
+  if type(t) ~= "table" or type(t.id) ~= "string" or type(t.name) ~= "string" then return nil end
+  return { id = t.id, name = t.name, artists = tostring(t.artists or ""), album = tostring(t.album or ""),
+    dur = tonumber(t.dur) or 0, fee = tonumber(t.fee) or 0 }
 end
 
-local function clean_tracks(list, limit)
+local function slim_list(list, limit)
   local out = {}
   for _, t in ipairs(type(list) == "table" and list or {}) do
-    if type(t) == "table" and type(t.id) == "string" and type(t.name) == "string" and #out < limit then
-      out[#out + 1] = { id = t.id, name = t.name, artists = tostring(t.artists or ""), album = tostring(t.album or ""),
-        dur = tonumber(t.dur) or 0, fee = tonumber(t.fee) or 0 }
-    end
+    if #out < limit then out[#out + 1] = slim(t) end
   end
   return out
 end
@@ -46,22 +45,23 @@ do
   local text = rex.fs.exists(STATE) and rex.fs.read(STATE)
   local ok, saved = pcall(rex.json.decode, text or "")
   if ok and type(saved) == "table" then
-    P.queue = clean_tracks(saved.queue, 1000)
+    P.queue = slim_list(saved.queue, 1000)
     P.index = math.max(0, math.min(#P.queue, math.floor(tonumber(saved.index) or 0)))
-    P.liked = clean_tracks(saved.liked, 5000)
-    P.history = clean_tracks(saved.history, 200)
-    for _, m in ipairs(P.MODES) do
+    P.liked = slim_list(saved.liked, 5000)
+    P.history = slim_list(saved.history, 200)
+    for _, m in ipairs(MODES) do
       if saved.mode == m then P.mode = m end
     end
     P.volume = math.max(0, math.min(1, tonumber(saved.volume) or 0.8))
+    -- 登录的是谁。真正的登录凭据在 api.lua 管的 cookie 文件里；那个文件没了，这里记的也不算数
+    local u = saved.user
+    if type(u) == "table" and type(u.id) == "string" and type(u.name) == "string" and api.has_session() then
+      api.user = { id = u.id, name = u.name }
+    end
     for _, p in ipairs(type(saved.saved) == "table" and saved.saved or {}) do
       if type(p) == "table" and type(p.id) == "string" then P.saved[#P.saved + 1] = { id = p.id, name = tostring(p.name or "Playlist") } end
     end
   end
-end
-
-local function mkdir(path)
-  rex.exec({ "/bin/mkdir", "-p", path }, { timeout = 5 })
 end
 
 local saving
@@ -77,7 +77,7 @@ function P.save()
     local list = function(l) return #l > 0 and l or rex.json.array({}) end
     local ok = file:write(rex.json.encode({
       queue = list(P.queue), index = P.index, mode = P.mode, volume = P.volume,
-      liked = list(P.liked), history = list(P.history), saved = list(P.saved),
+      liked = list(P.liked), history = list(P.history), saved = list(P.saved), user = api.user,
     }))
     if not file:close() or not ok then return rex.log("warn", "rexmusic: could not finish writing " .. tmp) end
     os.rename(tmp, STATE)
@@ -119,40 +119,12 @@ local function touch()
   end
 end
 
--- 播放进程的程序在哪。settings.engine 可以指定一条现成的命令；否则用 engine/engine.swift 编出来的，第一次用时编一次
-local function engine_argv()
-  local custom = settings.engine
-  if type(custom) == "table" then
-    local argv = {}
-    for _, word in ipairs(custom) do argv[#argv + 1] = word end
-    return argv
-  elseif type(custom) == "string" then
-    return { custom }
-  end
-  -- 插件目录在 Rex 配置目录下，名字就是模块名 rexmusic（可以是软链）
-  local config = (package.path or ""):match("^(.-)/%?%.lua") or (HOME .. "/.config/rex")
-  local src = config .. "/rexmusic/engine"
-  local st = rex.fs.exists(src .. "/engine.swift") and rex.fs.stat(src .. "/engine.swift")
-  if not st then return nil, "The audio engine's source is missing: " .. src .. "/engine.swift" end
-  -- 源码变了就换个名字重新编
-  local bin = DIR .. "/bin/engine-" .. string.format("%.0f-%.0f", st.size or 0, st.mtime or 0)
-  if rex.fs.exists(bin) then return { bin } end
-  mkdir(DIR .. "/bin")
-  local r, err = rex.exec({ "/usr/bin/swiftc", "-O", "-swift-version", "5", "-o", bin, src .. "/engine.swift",
-    "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", src .. "/Info.plist" }, { timeout = 240 })
-  if not r or not r.ok then
-    local why = r and (r.stderr or ""):match("error:[^\n]*") or tostring(err)
-    return nil, "Could not build the audio engine (it needs the Xcode command line tools): " .. tostring(why)
-  end
-  return { bin }
-end
-
 -- 让播放进程跑着。已经在跑就什么都不做
 local function ensure()
   if not rex.fs.exists(IPC .. "/q") then mkdir(IPC .. "/q") end
   touch()
   if alive() then return true end
-  local argv, err = engine_argv()
+  local argv, err = engine.argv()
   if not argv then return nil, err end
   argv[#argv + 1] = "--dir"
   argv[#argv + 1] = IPC
@@ -166,7 +138,7 @@ local function ensure()
 end
 
 -- 给播放进程一条命令：q/ 里一个文件一条，文件名是序号，它按序号处理。连着发几条也不会互相盖掉
-local seq = 0
+local seq, sent_at = 0, 0 -- 最后一条命令的序号和发出的时间
 local function send(op, fields)
   seq = math.max(seq + 1, math.floor(now() * 1000))
   local body = fields or {}
@@ -178,7 +150,7 @@ local function send(op, fields)
   file:write(rex.json.encode(body))
   file:close()
   os.rename(tmp, IPC .. "/q/" .. name .. ".json")
-  P.sent = { op = op, at = now() }
+  sent_at = now()
   return true
 end
 
@@ -226,11 +198,11 @@ local function halt()
   clear()
 end
 
+-- 给人看一句话（窗格画在最后一行，几秒后不再显示）
 local function say(msg, bad)
   P.note, P.note_bad, P.note_at = msg, bad, now()
   P.changed()
 end
-P.say = say
 
 local function remember(t)
   local list = { slim(t) }
@@ -254,6 +226,17 @@ local function following(step, manual)
   if i < 1 then return (P.mode == "loop" or manual) and n or nil end
   if i > n then return (P.mode == "loop" or (manual and n > 0)) and 1 or nil end
   return i
+end
+
+-- 歌词晚一步取（下一个回调里），先让声音出来。取回来时已经换歌了就不要了
+local function fetch_lyrics(t)
+  rex.after(0, function()
+    local l = api.lyric(t.id)
+    if P.track == t then
+      P.lines = l and lyrics.parse(l.lrc, l.tr) or {}
+      P.changed()
+    end
+  end)
 end
 
 -- 放队列里的第 i 首。opts：step 这首放不了时往哪边找下一首（1、-1，0 是不找），manual 是不是人按的，
@@ -286,14 +269,7 @@ function P.start(i, opts)
       remember(t)
       P.save()
       P.changed()
-      -- 歌词晚一步取，先让声音出来
-      rex.after(0, function()
-        local l = api.lyric(t.id)
-        if P.track == t then
-          P.lines = l and lyrics.parse(l.lrc, l.tr) or {}
-          P.changed()
-        end
-      end)
+      fetch_lyrics(t)
       return true
     end
     P.starting = nil
@@ -318,10 +294,7 @@ end
 
 -- 换一个队列，从第 i 首开始放
 function P.play_list(tracks, i)
-  P.queue = {}
-  for _, t in ipairs(tracks) do
-    if #P.queue < 1000 then P.queue[#P.queue + 1] = slim(t) end
-  end
+  P.queue = slim_list(tracks, 1000)
   return P.start(math.max(1, math.min(#P.queue, i or 1)), { manual = true })
 end
 
@@ -400,9 +373,9 @@ function P.set_volume(v)
 end
 
 function P.cycle_mode()
-  for i, m in ipairs(P.MODES) do
+  for i, m in ipairs(MODES) do
     if m == P.mode then
-      P.mode = P.MODES[i % #P.MODES + 1]
+      P.mode = MODES[i % #MODES + 1]
       break
     end
   end
@@ -469,11 +442,11 @@ function P.tick()
   end
   if st.id ~= P.track.id then
     -- 让它放这首已经好几秒了，它报的还是别的歌：命令没到，重来
-    if active and P.sent and now() - P.sent.at > 4 then recover("the audio engine did not start the song") end
+    if active and now() - sent_at > 4 then recover("the audio engine did not start the song") end
     return
   end
   -- 刚发了命令，播放进程还没处理到，它报的还是旧状态，先不信
-  if P.sent and (tonumber(st.seq) or 0) < seq and now() - P.sent.at < 1.5 then return end
+  if (tonumber(st.seq) or 0) < seq and now() - sent_at < 1.5 then return end
   local before = P.status
   if st.state == "error" and before.state == "paused" then
     -- 暂停着的时候断了（地址过期）：不自己响起来，记着，等按空格时重新取地址接着放
@@ -510,10 +483,7 @@ do
   if fresh(st) and t and st.id == t.id and (st.state == "playing" or st.state == "paused" or st.state == "loading") then
     P.track, P.status = t, st
     seq = math.max(seq, math.floor(tonumber(st.seq) or 0))
-    rex.after(0, function()
-      local l = api.lyric(t.id)
-      if P.track == t then P.lines = l and lyrics.parse(l.lrc, l.tr) or {} end
-    end)
+    fetch_lyrics(t)
   end
 end
 

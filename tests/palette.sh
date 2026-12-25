@@ -5,7 +5,7 @@ start_server
 players() { rex api call session.list_blocks "{\"session_id\":\"$SID\"}" | jq -r '[.blocks[] | select(.flavor == "felix.rexmusic.player" and .placement == "placed")] | length'; }
 hidden() { rex api call session.list_blocks "{\"session_id\":\"$SID\"}" | jq -r '[.blocks[] | select(.flavor == "felix.rexmusic.player" and .placement != "placed")] | length'; }
 
-for a in rexmusic_panel rexmusic_toggle rexmusic_next rexmusic_previous rexmusic_like; do
+for a in rexmusic_panel rexmusic_tab rexmusic_toggle rexmusic_next rexmusic_previous rexmusic_like; do
   rex actions | grep -q "$a" || fail "the action $a is not offered"
 done
 
@@ -41,4 +41,20 @@ rex do -s "$SID" rexmusic_panel >/dev/null
 [ "$(hidden)" = 0 ] || fail "the hidden player was left behind"
 PLAYER=$(rex api call session.list_blocks "{\"session_id\":\"$SID\"}" | jq -r '.blocks[] | select(.flavor == "felix.rexmusic.player") | .block_id')
 call stop >/dev/null
+rex do -s "$SID" rexmusic_panel >/dev/null
+[ "$(players)" = 0 ] || fail "the panel did not close"
+
+# 在新标签页里开：多一个标签页，切到它；再来一次不开第二个，还是切到它
+tabs() { rex api call session.view "{\"session_id\":\"$SID\"}" | jq -r '.windows | length'; }
+active() { rex api call session.view "{\"session_id\":\"$SID\"}" | jq -r .active_window_id; }
+window_of() { rex api call session.list_blocks "{\"session_id\":\"$SID\"}" | jq -r --arg b "$1" '.blocks[] | select(.block_id == $b) | .window_id'; }
+before=$(tabs); home=$(active)
+T=$(rex do -s "$SID" rexmusic_tab | jq -r .id)
+[ "$(tabs)" = $((before + 1)) ] || fail "the action did not open a new tab"
+[ "$(active)" = "$(window_of "$T")" ] || fail "the new tab is not the one showing"
+rex api call session.focus_window "{\"session_id\":\"$SID\",\"window_id\":\"$home\"}" >/dev/null || fail "could not go back to the first tab"
+[ "$(active)" = "$home" ] || fail "the first tab is not showing"
+[ "$(rex do -s "$SID" rexmusic_tab | jq -r .id)" = "$T" ] || fail "a second run should go to the open player"
+[ "$(tabs)" = $((before + 1)) ] || fail "a second run opened another tab"
+[ "$(active)" = "$(window_of "$T")" ] || fail "a second run did not go to the player's tab"
 pass

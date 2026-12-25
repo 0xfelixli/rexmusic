@@ -20,11 +20,11 @@ rm "$TMP/slow"
 wait_for "the next song was lost among the other keys" is .track.name "Second Song"
 wait_for "the engine is not on the song the player shows" engine_is .id 102
 wait_for "the player and the engine disagree" engine_is .state playing
-[ "$(st .state)" = playing ] || fail "the player should show it playing"
+wait_for "the player should show it playing" is .state playing
 key "]" space
 wait_for "next then pause should leave the new song paused" engine_is .state paused
 [ "$(engine_state .id)" = 104 ] || fail "the engine paused the wrong song: $(engine_state .id)"
-[ "$(st .state)" = paused ] || fail "the player should show it paused"
+wait_for "the player should show it paused" is .state paused
 key space
 wait_for "resume did nothing" engine_is .state playing
 

@@ -4,7 +4,8 @@
 start_server
 open_player
 
-[ "$(view '.items | length')" = 9 ] || fail "the home menu should have 9 items"
+[ "$(view '.items | length')" = 10 ] || fail "the home menu should have 10 items"
+[ "$(view '.items[9].label')" = "Sign in" ] || fail "the last item should be Sign in"
 key j
 wait_for "j did not move down" viewing .selected 2
 key k

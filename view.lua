@@ -3,25 +3,25 @@
 
 local api = require("rexmusic.api")
 local P = require("rexmusic.player")
+local engine = require("rexmusic.engine")
+local lyrics = require("rexmusic.lyrics")
 
 local NAME = "RexMusic"
 local width = rex.text.width
 local unpack = table.unpack or unpack
+local style = rex.tui.style
 
 -- ---------- 样式 ----------
 
-local function style(t) return rex.tui.style(t) end
-local PRIMARY = "#f472b6"
 local S = {
   plain = style {}, bold = style { bold = true }, dim = style { dim = true },
-  title = style { fg = PRIMARY, bold = true },
-  picked = style { fg = PRIMARY, bold = true },
-  playing = style { fg = "#34d399", bold = true },
-  liked = style { fg = "#fb7185" },
-  off = style { dim = true, italic = true },
-  lyric = style { fg = PRIMARY, bold = true },
+  accent = style { fg = "#f472b6", bold = true },  -- 标题、选中的那一项、正在唱的那句歌词
+  playing = style { fg = "#34d399", bold = true }, -- 正在放的那首
+  heart = style { fg = "#fb7185" },
+  off = style { dim = true, italic = true },       -- 放不了的歌
   bad = style { fg = "red", bold = true },
-  rail = style { fg = "#4b5563" },
+  rail = style { fg = "#4b5563" },                 -- 进度条还没走到的部分
+  code = style { fg = "#000000", bg = "#ffffff" }, -- 二维码：不管什么主题都是白底黑格
 }
 
 -- 进度条的渐变：青 → 紫 → 粉。每个颜色的样式只建一次
@@ -30,10 +30,9 @@ local shades = {}
 local function shade(at) -- at：0 到 1
   local x = math.max(0, math.min(1, at)) * (#STOPS - 1)
   local i = math.min(#STOPS - 2, math.floor(x)) + 1
-  local k = x - (i - 1)
-  local a, b = STOPS[i], STOPS[i + 1]
-  local hex = string.format("#%02x%02x%02x", math.floor(a[1] + (b[1] - a[1]) * k + 0.5),
-    math.floor(a[2] + (b[2] - a[2]) * k + 0.5), math.floor(a[3] + (b[3] - a[3]) * k + 0.5))
+  local a, b, k = STOPS[i], STOPS[i + 1], x - (i - 1)
+  local function mix(c) return math.floor(a[c] + (b[c] - a[c]) * k + 0.5) end
+  local hex = string.format("#%02x%02x%02x", mix(1), mix(2), mix(3))
   shades[hex] = shades[hex] or style { fg = hex }
   return shades[hex]
 end
@@ -59,10 +58,10 @@ local function clean(text)
 end
 
 -- ---------- 菜单 ----------
--- 一层菜单是一个 node：{ title, kind = "menu" | "tracks", items, load, sel, top, ... }
+-- 一层菜单是一个 node：{ title, kind = "menu" | "tracks" | "login", items, load, sel, top, ... }
 --   menu 的 item：{ label, note, open = function() return node end } 或 { label, run = function(self) end }
 --   tracks 的 item：一首歌 { id, name, artists, album, dur, fee }
--- load 是取 items 的函数（要联网的在打开之后才调）；live 的 node 每次画之前都重新取（队列、收藏这些会变的）
+-- load 是取 items 的函数（要联网的在打开之后才调）；live 的 node 每次用之前都重新取（队列、收藏这些会变的）
 
 local function node(t)
   t.sel, t.top = t.sel or 1, t.top or 0
@@ -87,74 +86,86 @@ local function playlist_node(p)
   return n
 end
 
--- 一串歌单：排行榜、推荐、热门
-local function playlists_node(title, fetch)
-  return node { title = title, kind = "menu", load = function()
+-- 一串能点进去的东西（歌单、专辑、歌手）：fetch 取回 { id, name, note, count } 的列表，open 把其中一个变成下一层
+local function list_node(title, fetch, open, extra)
+  local n = node { title = title, kind = "menu", load = function()
     local list, err = fetch()
     if not list then return nil, err end
     local items = {}
-    for _, p in ipairs(list) do
-      items[#items + 1] = { label = p.name, note = p.note or (p.count and p.count .. " songs") or nil,
-        open = function() return playlist_node(p) end }
+    for i, x in ipairs(list) do
+      items[i] = { label = x.name, id = x.id, note = x.note or (x.count and x.count .. " songs") or nil,
+        open = function() return open(x) end }
     end
     return items
   end }
+  for k, v in pairs(extra or {}) do n[k] = v end
+  return n
 end
 
+local function queue_node()
+  return tracks_node("Queue", function() return P.queue end, { live = true, queue = true, sel = math.max(1, P.index) })
+end
+
+-- 搜索的四种结果，以及点开其中一个是什么
 local KINDS = { "songs", "playlists", "albums", "artists" }
+local OPEN = {
+  playlists = playlist_node,
+  albums = function(x) return tracks_node(x.name, function() return api.album(x.id) end) end,
+  artists = function(x) return tracks_node(x.name, function() return api.artist(x.id) end) end,
+}
 local function search_node(text, kind)
-  local known = false
-  for _, k in ipairs(KINDS) do known = known or k == kind end
-  if not known then kind = "songs" end
+  if not OPEN[kind] then kind = "songs" end
   local title = "Search “" .. fit(clean(text), 24) .. "” · " .. kind
-  local n
-  if kind == "songs" then
-    n = tracks_node(title, function() return api.search(text, "songs") end)
-  else
-    n = node { title = title, kind = "menu", load = function()
-      local list, err = api.search(text, kind)
-      if not list then return nil, err end
-      local items = {}
-      for _, x in ipairs(list) do
-        items[#items + 1] = { label = x.name, note = x.note or (x.count and x.count .. " songs") or nil, open = function()
-          if kind == "playlists" then return playlist_node(x) end
-          if kind == "albums" then return tracks_node(x.name, function() return api.album(x.id) end) end
-          return tracks_node(x.name, function() return api.artist(x.id) end)
-        end }
-      end
-      return items
-    end }
-  end
+  local function fetch() return api.search(text, kind) end
+  local n = kind == "songs" and tracks_node(title, fetch) or list_node(title, fetch, OPEN[kind])
   n.search = { text = text, kind = kind }
   return n
 end
 
-local function copy(list)
-  local out = {}
-  for i, t in ipairs(list) do out[i] = t end
-  return out
+local search, open_link, open_login, sign_out
+
+-- 要登录才有的列表。服务说登录失效了，就把登录的人忘掉，首页回到 Sign in
+local function mine(fetch)
+  return function()
+    local list, err, code = fetch()
+    if not list and code == 301 then
+      api.user = nil
+      P.save()
+    end
+    return list, err
+  end
 end
 
-local push, replace, search, open_link
-
+-- 首页。登录了的话前面多两项自己的东西；最后一项是登录或退出
 local function home()
-  return node { title = NAME, kind = "menu", items = {
-    { label = "Charts", open = function() return playlists_node("Charts", api.charts) end },
-    { label = "Recommended playlists", open = function() return playlists_node("Recommended playlists", api.recommended) end },
-    { label = "Popular playlists", open = function() return playlists_node("Popular playlists", api.popular) end },
-    { label = "Search", note = "/", run = function(self) search(self) end },
-    { label = "Liked songs", open = function() return tracks_node("Liked songs", function() return copy(P.liked) end, { live = true, liked = true }) end },
-    { label = "Recently played", open = function() return tracks_node("Recently played", function() return copy(P.history) end, { live = true }) end },
-    { label = "Queue", open = function() return tracks_node("Queue", function() return copy(P.queue) end, { live = true, queue = true, sel = math.max(1, P.index) }) end },
-    { label = "Saved playlists", open = function()
-      return node { title = "Saved playlists", kind = "menu", live = true, saved = true, load = function()
-        local items = {}
-        for _, p in ipairs(P.saved) do items[#items + 1] = { label = p.name, id = p.id, open = function() return playlist_node(p) end } end
-        return items
-      end }
-    end },
-    { label = "Open a playlist by link", run = function(self) open_link(self) end },
-  } }
+  return node { title = NAME, kind = "menu", live = true, load = function()
+    local user = api.user
+    local function count(list, what) return #list > 0 and #list .. " " .. what .. (#list == 1 and "" or "s") or nil end
+    local items = {
+      { label = "Charts", open = function() return list_node("Charts", api.charts, playlist_node) end },
+      { label = "Recommended playlists", open = function() return list_node("Recommended playlists", api.recommended, playlist_node) end },
+      { label = "Popular playlists", open = function() return list_node("Popular playlists", api.popular, playlist_node) end },
+      { label = "Search", note = "/", run = function(self) return search(self) end },
+      { label = "Liked songs", note = count(P.liked, "song"), open = function() return tracks_node("Liked songs", function() return P.liked end, { live = true, liked = true }) end },
+      { label = "Recently played", note = count(P.history, "song"), open = function() return tracks_node("Recently played", function() return P.history end, { live = true }) end },
+      { label = "Queue", note = count(P.queue, "song"), open = queue_node },
+      { label = "Saved playlists", note = count(P.saved, "playlist"), open = function()
+        return list_node("Saved playlists", function() return P.saved end, playlist_node, { live = true, saved = true })
+      end },
+      { label = "Open a playlist by link", run = function(self) return open_link(self) end },
+    }
+    if user then
+      table.insert(items, 1, { label = "Daily recommendations", note = "for " .. user.name,
+        open = function() return tracks_node("Daily recommendations", mine(api.daily)) end })
+      table.insert(items, 2, { label = "My playlists",
+        open = function() return list_node("My playlists", mine(api.my_playlists), playlist_node) end })
+    end
+    if not api.fixed_session then
+      items[#items + 1] = user and { label = "Sign out", note = user.name, run = function(self) return sign_out(self) end }
+        or { label = "Sign in", note = "scan a code with your phone", run = function(self) return open_login(self) end }
+    end
+    return items
+  end }
 end
 
 local function stack(self)
@@ -173,6 +184,12 @@ local function items_of(n)
   return n.items or {}
 end
 
+local function selected(self)
+  local n = top(self)
+  return items_of(n)[n.sel], n
+end
+
+-- 在最后一行说一句话，过几秒自己消失
 local function say(self, msg, bad)
   local c = self.cache
   c.msg, c.msg_bad = msg, bad
@@ -200,15 +217,10 @@ local function load(self, n)
   end)
 end
 
-function push(self, n)
+-- 进到下一层。replace：换掉现在这一层（换一种搜索结果时用），首页不会被换掉
+local function push(self, n, replace)
   local s = stack(self)
-  s[#s + 1] = n
-  load(self, n)
-end
-
-function replace(self, n)
-  local s = stack(self)
-  s[math.max(2, #s)] = n
+  s[replace and math.max(2, #s) or #s + 1] = n
   load(self, n)
 end
 
@@ -222,8 +234,7 @@ function search(self, text, kind)
   text = text or self:input { title = "Search songs, playlists, albums and artists" }
   text = text and text:gsub("^%s+", ""):gsub("%s+$", "") or ""
   if text == "" then return { ok = false, error = "cancelled" } end
-  local n = search_node(text, kind)
-  if top(self).search then replace(self, n) else push(self, n) end
+  push(self, search_node(text, kind), top(self).search ~= nil)
   return { ok = true }
 end
 
@@ -239,53 +250,279 @@ function open_link(self, text)
   return { ok = true, id = id }
 end
 
+-- ---------- 登录 ----------
+-- 扫码登录：要一个 key，把它编成二维码画出来，每两秒问一次扫得怎么样了。
+-- 这一层菜单是 kind = "login" 的 node：qr 是二维码的格子，state 是 waiting / scanned，codes 是已经换过几个码
+
+local fetch_login
+
+local function poll_login(self, n, key)
+  self:after(2, function()
+    -- 已经退出这一层，或者换了新的码：这一轮不问了
+    if top(self) ~= n or n.key ~= key then return end
+    local state = api.qr_check(key)
+    if state == "done" then
+      local user = api.account()
+      if user then
+        P.save()
+        self.cache.stack = nil
+        return say(self, "Signed in as " .. user.name)
+      end
+      n.qr, n.key, n.err = nil, nil, "The sign-in did not finish. Press r to try again."
+      return self:redraw()
+    elseif state == "expired" then
+      -- 码过期了自动换新的；换过几次还没人扫，就停下等按 r，不在没人看的窗格里一直问
+      if (n.codes or 0) < 5 then return fetch_login(self, n) end
+      n.qr, n.key, n.err = nil, nil, "The sign-in code expired. Press r for a new one."
+      return self:redraw()
+    end
+    n.state = state or n.state -- 这次没问到：下次再问
+    self:redraw()
+    poll_login(self, n, key)
+  end)
+end
+
+function fetch_login(self, n)
+  n.loading, n.err, n.qr, n.key = true, nil, nil, nil
+  self:redraw()
+  self:after(0, function()
+    local key, err = api.qr_key()
+    local rows
+    if key then rows, err = engine.qr(api.qr_text(key)) end
+    n.loading = nil
+    if not rows then
+      n.err = err
+      return self:redraw()
+    end
+    n.key, n.qr, n.state, n.codes = key, rows, "waiting", (n.codes or 0) + 1
+    self:redraw()
+    poll_login(self, n, key)
+  end)
+end
+
+function open_login(self)
+  local n = node { title = "Sign in", kind = "login" }
+  push(self, n)
+  fetch_login(self, n)
+  return { ok = true }
+end
+
+function sign_out(self)
+  api.sign_out()
+  P.save()
+  self.cache.stack = nil
+  say(self, "Signed out")
+  return { ok = true }
+end
+
 -- ---------- 画面 ----------
 
 local MODE = { order = "→ in order", loop = "↻ repeat all", one = "↻ repeat one", shuffle = "⤮ shuffle" }
 local ICON = { playing = "▶", paused = "‖", loading = "…", idle = "■" }
 
--- 把窗格分成几块：返回各块的行号和大小，draw 和鼠标都用它
+-- 把窗格分成几块：返回各块的行号和大小，draw 和鼠标都用它。从上往下：
+-- 第 1 行路径，（空行），列表，（空行，歌词），现在这首，进度条，最后一行提示
 local function layout(n, w, h)
   local g = { w = w, h = h, margin = w >= 110 and 4 or (w >= 60 and 2 or 1) }
   g.inner = math.max(1, w - 2 * g.margin)
+  g.x = g.margin + 1
   local lyric_rows = h >= 30 and 5 or (h >= 22 and 3 or (h >= 15 and 1 or 0))
-  local gaps = h >= 12
-  -- 从下往上：按键提示、进度条、现在这首、（空行、歌词）
+  local gap = h >= 12 and 1 or 0
+  -- 登录时地方都留给二维码
+  if n.kind == "login" then lyric_rows, gap = 0, 0 end
   g.hints, g.bar, g.now = h, h - 1, h - 2
   g.lyric_rows = lyric_rows
-  g.lyric_y = g.now - (lyric_rows > 0 and (lyric_rows + (gaps and 1 or 0)) or 0)
-  g.list_y = gaps and 3 or 2
-  g.list_h = (lyric_rows > 0 and g.lyric_y or g.now) - g.list_y - (gaps and 1 or 0)
+  g.lyric_y = g.now - (lyric_rows > 0 and lyric_rows + gap or 0)
+  g.list_y = 2 + gap
+  g.list_h = g.lyric_y - g.list_y - gap
   g.cols = g.inner >= 100 and 2 or 1
   g.cw = math.floor(g.inner / g.cols)
   return g
 end
 
-local function draw_item(f, x, y, cw, n, item, i, digits, selected)
-  local w = cw - 2
-  local head = (selected and "▸" or " ") .. string.format("%" .. digits .. "d. ", i)
-  local spans = { (selected and S.picked or S.dim)(head) }
+-- 一首歌占一行，各栏对齐：歌名、歌手、（够宽时）专辑、♥、时长。窄了先去掉专辑，再去掉歌手
+local function track_spans(t, w, selected)
+  local now = P.track and P.track.id == t.id
+  -- 会员专享、付费专辑的歌没登录放不了，先标暗
+  local locked = t.unavailable or ((t.fee == 1 or t.fee == 4) and not api.signed_in())
+  local name_style = now and S.playing or (locked and S.off or (selected and S.accent or S.plain))
+  local name = (now and "♪ " or "") .. clean(t.name)
+  local room = w - 8 -- 尾巴 8 格：♥ 和右对齐的时长
+  if room < 4 then return { name_style(fit(name, w)) } end
+  local album_w = (w >= 90 and t.album ~= "") and math.floor(room * 0.3) or 0
+  local artist_w = room >= 16 and math.floor(room * (album_w > 0 and 0.26 or 0.4)) or 0
+  local spans = { name_style(pad(name, room - artist_w - album_w)) }
+  if artist_w > 0 then spans[#spans + 1] = S.dim("  " .. pad(clean(t.artists), artist_w - 2)) end
+  if album_w > 0 then spans[#spans + 1] = S.dim("  " .. pad(clean(t.album), album_w - 2)) end
+  spans[#spans + 1] = S.heart(P.is_liked(t.id) and " ♥ " or "   ")
+  spans[#spans + 1] = S.dim(string.format("%5s", t.dur > 0 and clock(t.dur) or ""))
+  return spans
+end
+
+local function draw_item(f, x, y, w, n, item, head, selected)
+  local spans = { (selected and S.accent or S.dim)(head) }
   local room = w - width(head)
   if n.kind == "tracks" then
-    local now = P.track and P.track.id == item.id
-    local tail = (P.is_liked(item.id) and "♥ " or "") .. (item.dur > 0 and clock(item.dur) or "")
-    room = room - width(tail) - 1
-    local name = fit((now and "♪ " or "") .. clean(item.name), room)
-    -- 会员专享、付费专辑的歌没登录放不了，先标暗
-    local locked = item.unavailable or ((item.fee == 1 or item.fee == 4) and not api.signed_in)
-    local st = now and S.playing or (locked and S.off or (selected and S.picked or S.plain))
-    spans[#spans + 1] = st(name)
-    local left = room - width(name)
-    local by = left >= 6 and item.artists ~= "" and fit("  " .. clean(item.artists), left) or ""
-    spans[#spans + 1] = S.dim(by .. string.rep(" ", math.max(0, left - width(by)) + 1))
-    spans[#spans + 1] = S.dim(tail)
+    for _, span in ipairs(track_spans(item, room, selected)) do spans[#spans + 1] = span end
   else
     local label = fit(clean(item.label), room)
-    spans[#spans + 1] = (selected and S.picked or S.plain)(label)
+    spans[#spans + 1] = (selected and S.accent or S.plain)(label)
     local left = room - width(label)
     if item.note and left >= 6 then spans[#spans + 1] = S.dim(fit("  " .. clean(item.note), left)) end
   end
   f:print(x, y, unpack(spans))
+end
+
+local EMPTY = {
+  liked = "No liked songs yet. Press f on a song to like it.",
+  queue = "The queue is empty. Open a list and press enter on a song.",
+  saved = "No saved playlists yet. Press s inside a playlist to save it.",
+}
+
+local function draw_list(f, g, n)
+  local items = items_of(n)
+  if n.loading then return f:print(g.x, g.list_y, S.dim("Loading…")) end
+  if n.err then return f:print(g.x, g.list_y, S.bad(fit(n.err, g.inner))) end
+  if #items == 0 then
+    local empty = n.liked and EMPTY.liked or n.queue and EMPTY.queue or n.saved and EMPTY.saved or "Nothing here."
+    return f:print(g.x, g.list_y, S.dim(fit(empty, g.inner)))
+  end
+  n.sel = math.max(1, math.min(n.sel, #items))
+  local row = math.floor((n.sel - 1) / g.cols)
+  n.top = math.max(0, math.min(n.top, row), row - g.list_h + 1)
+  local number = "%" .. #tostring(#items) .. "d. "
+  for i = n.top * g.cols + 1, math.min(#items, (n.top + g.list_h) * g.cols) do
+    local col, r = (i - 1) % g.cols, math.floor((i - 1) / g.cols) - n.top
+    local head = (i == n.sel and "▸" or " ") .. string.format(number, i)
+    draw_item(f, g.x + col * g.cw, g.list_y + r, g.cw - 2, n, items[i], head, i == n.sel)
+  end
+end
+
+local SCAN = { waiting = "Waiting for the scan…", scanned = "Scanned. Now confirm on your phone." }
+local QUIET = 2 -- 二维码四周留白的格数，扫码要靠它认边
+
+-- 二维码一行字画两行格子：上下都黑是 █，只有上面黑是 ▀，只有下面黑是 ▄
+local function draw_login(f, g, n)
+  if n.loading then return f:print(g.x, g.list_y, S.dim("Getting a sign-in code…")) end
+  if n.err then return f:print(g.x, g.list_y, S.bad(fit(n.err, g.inner))) end
+  local rows = n.qr
+  if not rows then return end
+  local size = #rows + QUIET * 2
+  local qh = math.ceil(size / 2)
+  local status = SCAN[n.state] or SCAN.waiting
+  -- 够宽就把说明放在码的右边，不够就在码下面放两行
+  local side = g.inner >= size + 3 + 32
+  local need = side and qh or qh + 2
+  if g.inner < size or g.list_h < need then
+    f:print(g.x, g.list_y, S.bad(fit("This pane is too small to show the sign-in code.", g.inner)))
+    if g.list_h >= 2 then
+      f:print(g.x, g.list_y + 1, S.dim(fit(string.format(
+        "Make it at least %d columns by %d rows, or run Open RexMusic in a New Tab.",
+        size + 2 * g.margin, need + g.h - g.list_h), g.inner)))
+    end
+    return
+  end
+  local function dark(y, x)
+    local row = rows[y]
+    return row ~= nil and x >= 1 and row:sub(x, x) == "1"
+  end
+  for r = 0, qh - 1 do
+    local line = {}
+    for x = 1 - QUIET, #rows + QUIET do
+      local up, down = dark(2 * r + 1 - QUIET, x), dark(2 * r + 2 - QUIET, x)
+      line[#line + 1] = up and (down and "█" or "▀") or (down and "▄" or " ")
+    end
+    f:print(g.x, g.list_y + r, S.code(table.concat(line)))
+  end
+  if side then
+    local x, room = g.x + size + 3, g.inner - size - 3
+    local text = {
+      { S.accent, "Sign in to NetEase Cloud Music" }, {},
+      { S.plain, "1. Open the app on your phone" }, { S.plain, "2. Scan this code" }, { S.plain, "3. Confirm on the phone" }, {},
+      { S.bold, status }, {}, { S.dim, "r new code · esc cancel" },
+    }
+    for i, line in ipairs(text) do
+      if line[2] and i <= g.list_h then f:print(x, g.list_y + i - 1, line[1](fit(line[2], room))) end
+    end
+  else
+    f:print(g.x, g.list_y + qh, S.bold(fit(status, g.inner)))
+    f:print(g.x, g.list_y + qh + 1, S.dim(fit("Scan with the NetEase Cloud Music app · r new code · esc cancel", g.inner)))
+  end
+end
+
+local function draw_lyrics(f, g)
+  if g.lyric_rows == 0 then return end
+  local half = math.floor(g.lyric_rows / 2)
+  local lines = P.lines
+  local note = not P.track and "Pick a song and press enter. The music keeps playing when you close this pane."
+    or not lines and "…" or #lines == 0 and "No lyrics for this song"
+  if note then return f:print(g.x, g.lyric_y + half, S.dim(fit(note, g.inner))) end
+  -- 正在唱的那句放在中间，前后各几句
+  local at = lyrics.at(lines, P.pos() + 0.2)
+  for r = 0, g.lyric_rows - 1 do
+    local line = lines[at + r - half]
+    if line then
+      local text = fit(clean(line.text), g.inner)
+      local spans = { (r == half and S.accent or S.dim)(text) }
+      local left = g.inner - width(text)
+      if line.tr and r == half and left >= 8 then spans[2] = S.dim(fit("   " .. clean(line.tr), left)) end
+      f:print(g.x, g.lyric_y + r, unpack(spans))
+    end
+  end
+end
+
+-- 最后一行的按键提示，按现在这一层能做什么来给；放不下的从后面截掉
+local function hints(n)
+  if n.kind == "login" then return "r new code · esc back · ? keys · q close" end
+  local play = "space pause · [ ] prev next"
+  if n.queue then return "enter play · d remove · " .. play .. " · m mode · esc back · ? keys" end
+  if n.kind == "tracks" then
+    return "enter play · a play next · f like · " .. (n.playlist and "s save · " or "") .. play .. " · / search · ? keys"
+  end
+  return "enter open · / search · " .. play .. " · m mode · ? keys · q close"
+end
+
+local function draw_player(self, f, g, n)
+  local c = self.cache
+  local state, t = P.state(), P.track
+  -- 现在这首。右边是音质、播放模式、音量，太窄就不要了
+  local right = MODE[P.mode] .. "   vol " .. math.floor(P.volume * 100 + 0.5) .. "%"
+  if t and P.quality then right = P.quality .. "   " .. right end
+  if g.inner - width(right) < 12 then right = "" end
+  local room = g.inner - width(right) - (right ~= "" and 2 or 0)
+  local spans
+  if t then
+    local head = ICON[state] .. " "
+    local heart = P.is_liked(t.id) and "♥ " or ""
+    local name = fit(clean(t.name), math.max(4, room - width(head .. heart)))
+    local by = fit(" - " .. clean(t.artists), room - width(head .. heart .. name))
+    spans = { (state == "playing" and S.playing or S.bold)(head), S.heart(heart), S.accent(name), S.dim(by),
+      S.plain(string.rep(" ", g.inner - width(head .. heart .. name .. by .. right))) }
+  else
+    spans = { S.dim(pad(ICON.idle .. " Nothing is playing", g.inner - width(right))) }
+  end
+  spans[#spans + 1] = S.dim(right)
+  f:print(g.x, g.now, unpack(spans))
+  -- 进度条：走过的部分是渐变的，头上一个圆点
+  local pos, dur = P.pos(), P.dur()
+  local time = " " .. clock(t and pos or 0) .. " / " .. clock(t and dur or 0)
+  local cells = math.max(4, g.inner - width(time))
+  local filled = (t and dur > 0) and math.max(1, math.floor(cells * math.min(1, pos / dur) + 0.5)) or 0
+  local bar = {}
+  for i = 1, cells do
+    bar[i] = i > filled and S.rail("─") or shade((i - 1) / math.max(1, cells - 1))(i == filled and "●" or "━")
+  end
+  bar[#bar + 1] = S.dim(time)
+  f:print(g.x, g.bar, unpack(bar))
+  c.bar = { x = g.x, n = cells }
+  -- 最后一行：一句话（窗格自己的优先，然后是播放器的），没有就是按键提示
+  local note = P.note and rex.time.now() - (P.note_at or 0) < 6
+  if c.msg or note then
+    local bad = c.msg and c.msg_bad or not c.msg and P.note_bad
+    f:print(g.x, g.hints, (bad and S.bad or S.bold)(fit(clean(c.msg or P.note), g.inner)))
+  else
+    f:print(g.x, g.hints, S.dim(fit(hints(n), g.inner)))
+  end
 end
 
 local HELP = {
@@ -300,7 +537,7 @@ local HELP = {
 
 -- 一列放不下就分成几列；窄到一列也不够宽时，说明文字截短
 local function draw_help(f)
-  f:print(1, 1, S.title(" " .. NAME .. " keys"), S.dim("   any key closes this"))
+  f:print(1, 1, S.accent(" " .. NAME .. " keys"), S.dim("   any key closes this"))
   local per = math.max(1, f.height - 2)
   local cols = math.max(1, math.min(math.ceil(#HELP / per), math.floor(f.width / 28)))
   local cw = math.floor(f.width / cols)
@@ -312,144 +549,51 @@ local function draw_help(f)
   end
 end
 
-local function draw_list(self, f, g, n)
-  local items = items_of(n)
-  local x0 = g.margin + 1
-  if n.loading then return f:print(x0, g.list_y, S.dim("Loading…")) end
-  if n.err then return f:print(x0, g.list_y, S.bad(fit(n.err, g.inner)), S.dim("")) end
-  if #items == 0 then
-    local empty = n.liked and "No liked songs yet. Press f on a song to like it."
-      or n.queue and "The queue is empty. Open a list and press enter on a song."
-      or n.saved and "No saved playlists yet. Press s inside a playlist to save it."
-      or "Nothing here."
-    return f:print(x0, g.list_y, S.dim(fit(empty, g.inner)))
-  end
-  n.sel = math.max(1, math.min(n.sel, #items))
-  local row = math.floor((n.sel - 1) / g.cols)
-  n.top = math.max(0, math.min(n.top, row), row - g.list_h + 1)
-  local digits = #tostring(#items)
-  for i = n.top * g.cols + 1, math.min(#items, (n.top + g.list_h) * g.cols) do
-    local col, r = (i - 1) % g.cols, math.floor((i - 1) / g.cols) - n.top
-    draw_item(f, x0 + col * g.cw, g.list_y + r, g.cw, n, items[i], i, digits, i == n.sel)
-  end
-end
-
-local function draw_lyrics(f, g)
-  if g.lyric_rows == 0 then return end
-  local x0, lines = g.margin + 1, P.lines
-  local mid = g.lyric_y + math.floor(g.lyric_rows / 2)
-  if not P.track then
-    return f:print(x0, mid, S.dim(fit("Pick a song and press enter. The music keeps playing when you close this pane.", g.inner)))
-  end
-  if not lines then return f:print(x0, mid, S.dim("…")) end
-  if #lines == 0 then return f:print(x0, mid, S.dim("No lyrics for this song")) end
-  local at = require("rexmusic.lyrics").at(lines, P.pos() + 0.2)
-  for r = 0, g.lyric_rows - 1 do
-    local line = lines[at + r - math.floor(g.lyric_rows / 2)]
-    if line then
-      local current = at + r - math.floor(g.lyric_rows / 2) == at
-      local text = fit(clean(line.text), g.inner)
-      local spans = { (current and S.lyric or S.dim)(text) }
-      local left = g.inner - width(text)
-      if line.tr and current and left >= 8 then spans[#spans + 1] = S.dim(fit("   " .. clean(line.tr), left)) end
-      f:print(x0, g.lyric_y + r, unpack(spans))
-    end
-  end
-end
-
-local function draw_player(self, f, g)
-  local x0, c = g.margin + 1, self.cache
-  local state, t = P.state(), P.track
-  -- 现在这首
-  if g.now >= 2 then
-    local right = MODE[P.mode] .. "   vol " .. math.floor(P.volume * 100 + 0.5) .. "%"
-    if t and P.quality then right = P.quality .. "   " .. right end
-    local room = g.inner - width(right) - 2
-    local spans
-    if t then
-      local head = ICON[state] .. " " .. (P.is_liked(t.id) and "♥ " or "")
-      local name = fit(clean(t.name), math.max(4, room - width(head)))
-      local by = fit(" - " .. clean(t.artists), math.max(0, room - width(head) - width(name)))
-      spans = { (state == "playing" and S.playing or S.bold)(head), S.title(name), S.dim(by) }
-      spans[#spans + 1] = S.plain(string.rep(" ", math.max(1, g.inner - width(head) - width(name) - width(by) - width(right))))
-    else
-      spans = { S.dim(pad(ICON.idle .. " Nothing is playing", math.max(1, g.inner - width(right)))) }
-    end
-    if room >= 10 then spans[#spans + 1] = S.dim(right) end
-    f:print(x0, g.now, unpack(spans))
-  end
-  -- 进度条
-  if g.bar >= 2 then
-    local pos, dur = P.pos(), P.dur()
-    local time = t and (" " .. clock(pos) .. " / " .. clock(dur)) or " 0:00 / 0:00"
-    local n = math.max(4, g.inner - width(time))
-    local filled = (t and dur > 0) and math.floor(n * math.min(1, pos / dur) + 0.5) or 0
-    local spans = {}
-    for i = 1, n do
-      spans[i] = i <= filled and shade((i - 1) / math.max(1, n - 1))("━") or S.rail("─")
-    end
-    spans[#spans + 1] = S.dim(time)
-    f:print(x0, g.bar, unpack(spans))
-    c.bar = { x = x0, n = n }
-  end
-  -- 最后一行：一句话，或者按键提示
-  local note = P.note and rex.time.now() - (P.note_at or 0) < 6 and P.note or nil
-  if c.msg then
-    f:print(x0, g.hints, (c.msg_bad and S.bad or S.bold)(fit(clean(c.msg), g.inner)))
-  elseif note then
-    f:print(x0, g.hints, (P.note_bad and S.bad or S.bold)(fit(clean(note), g.inner)))
-  else
-    f:print(x0, g.hints, S.dim(fit("enter play · space pause · [ ] prev next · / search · f like · m mode · ? keys · q close", g.inner)))
-  end
-end
-
 local function draw(self, f)
   local w, h = f.width, f.height
   local c = self.cache
   c.g = nil
+  -- 小到放不下三块东西：只说在放什么
   if w < 24 or h < 4 then
-    if w >= 4 and h >= 1 then f:print(1, 1, S.title(fit("♪ " .. (P.track and clean(P.track.name) or NAME), w))) end
+    if w >= 4 and h >= 1 then f:print(1, 1, S.accent(fit("♪ " .. (P.track and clean(P.track.name) or NAME), w))) end
     return
   end
   if c.helping then return draw_help(f) end
   local n = top(self)
   local g = layout(n, w, h)
   c.g = g
-  -- 第一行：现在在菜单的哪一层
+  -- 第一行：现在在菜单的哪一层；右边是这一层有几首歌，首页是登录的人
+  local levels = stack(self)
   local path = {}
-  for i, level in ipairs(stack(self)) do path[i] = clean(level.title) end
+  for i = 2, #levels do path[#path + 1] = clean(levels[i].title) end
   local count = #items_of(n)
-  local right = n.kind == "tracks" and count .. (count == 1 and " song" or " songs") or ""
-  local crumb = fit(table.concat(path, " › ", 2), math.max(0, g.inner - width(NAME) - width(right) - 5))
-  local spans = { S.title(NAME) }
-  if crumb ~= "" then spans[#spans + 1] = S.bold(" › " .. crumb) end
-  local used = width(NAME) + (crumb ~= "" and width(crumb) + 3 or 0)
-  spans[#spans + 1] = S.dim(string.rep(" ", math.max(1, g.inner - used - width(right))) .. right)
-  f:print(g.margin + 1, 1, unpack(spans))
-  if g.list_h >= 1 then draw_list(self, f, g, n) end
+  local right = n.kind == "tracks" and count .. (count == 1 and " song" or " songs")
+    or (#levels == 1 and api.user and "♪ " .. clean(api.user.name)) or ""
+  local crumb = fit(table.concat(path, " › "), g.inner - width(NAME) - width(right) - 5)
+  local left = NAME .. (crumb ~= "" and " › " .. crumb or "")
+  f:print(g.x, 1, S.accent(NAME), S.bold(left:sub(#NAME + 1)),
+    S.dim(string.rep(" ", math.max(1, g.inner - width(left) - width(right))) .. right))
+  if g.list_h >= 1 then
+    if n.kind == "login" then draw_login(f, g, n) else draw_list(f, g, n) end
+  end
   draw_lyrics(f, g)
-  draw_player(self, f, g)
+  draw_player(self, f, g, n)
 end
 
+-- 画的时候出错不能让窗格变成一片空白：记一次日志，在第一行说出来
 local function safe(fn)
   return function(self, f)
     local ok, err = pcall(fn, self, f)
-    if not ok then
-      if self.cache.draw_error ~= err then
-        self.cache.draw_error = err
-        rex.log("warn", "rexmusic: draw failed: " .. tostring(err))
-      end
-      pcall(function() f:print(1, 1, S.bad(fit("Drawing failed: " .. tostring(err), f.width))) end)
+    if ok then return end
+    if self.cache.draw_error ~= err then
+      self.cache.draw_error = err
+      rex.log("warn", "rexmusic: draw failed: " .. tostring(err))
     end
+    pcall(function() f:print(1, 1, S.bad(fit("Drawing failed: " .. tostring(err), f.width))) end)
   end
 end
 
 -- ---------- 操作 ----------
-
-local function selected(self)
-  local n = top(self)
-  return items_of(n)[n.sel], n
-end
 
 local function move(self, dx, dy)
   local n = top(self)
@@ -457,9 +601,15 @@ local function move(self, dx, dy)
   if #items == 0 then return end
   local cols = g and g.cols or 1
   local to = n.sel + dx + dy * cols
+  -- 左右不换行
   if dx ~= 0 and math.floor((to - 1) / cols) ~= math.floor((n.sel - 1) / cols) then return end
   n.sel = math.max(1, math.min(#items, to))
   self:redraw()
+end
+
+local function page(self, direction)
+  local g = self.cache.g
+  move(self, 0, direction * (g and g.list_h or 10))
 end
 
 local function activate(self)
@@ -477,8 +627,7 @@ local function activate(self)
 end
 
 local function save_playlist(self)
-  local n = top(self)
-  local p = n.playlist
+  local p = top(self).playlist
   if not p then return say(self, "Open a playlist first, then press s to save it") end
   for i, old in ipairs(P.saved) do
     if old.id == p.id then
@@ -508,18 +657,17 @@ local function remove(self)
   self:redraw()
 end
 
-local KEYS
-KEYS = {
+local KEYS = {
   enter = activate,
-  esc = back, backspace = back,
-  j = function(self) move(self, 0, 1) end, down = function(self) move(self, 0, 1) end,
-  k = function(self) move(self, 0, -1) end, up = function(self) move(self, 0, -1) end,
-  h = function(self) move(self, -1, 0) end, left = function(self) move(self, -1, 0) end,
-  l = function(self) move(self, 1, 0) end, right = function(self) move(self, 1, 0) end,
+  esc = back,
+  j = function(self) move(self, 0, 1) end,
+  k = function(self) move(self, 0, -1) end,
+  h = function(self) move(self, -1, 0) end,
+  l = function(self) move(self, 1, 0) end,
   g = function(self) top(self).sel = 1 self:redraw() end,
   G = function(self) local n = top(self) n.sel = math.max(1, #items_of(n)) self:redraw() end,
-  pageup = function(self) move(self, 0, -(self.cache.g and self.cache.g.list_h or 10)) end,
-  pagedown = function(self) move(self, 0, self.cache.g and self.cache.g.list_h or 10) end,
+  pageup = function(self) page(self, -1) end,
+  pagedown = function(self) page(self, 1) end,
   space = function() P.toggle() end,
   ["]"] = function() P.next() end,
   ["["] = function() P.prev() end,
@@ -527,7 +675,6 @@ KEYS = {
   ["."] = function() P.seek(10) end,
   ["-"] = function() P.set_volume(P.volume - 0.05) end,
   ["="] = function() P.set_volume(P.volume + 0.05) end,
-  ["+"] = function() P.set_volume(P.volume + 0.05) end,
   m = function(self) say(self, "Play mode: " .. MODE[P.cycle_mode()]) end,
   f = function(self)
     local item, n = selected(self)
@@ -545,22 +692,22 @@ KEYS = {
   s = save_playlist,
   ["/"] = function(self) search(self) end,
   tab = function(self)
-    local n = top(self)
-    if not n.search then return end
-    local at = 1
+    local found = top(self).search
+    if not found then return end
     for i, kind in ipairs(KINDS) do
-      if kind == n.search.kind then at = i end
+      if kind == found.kind then return push(self, search_node(found.text, KINDS[i % #KINDS + 1]), true) end
     end
-    replace(self, search_node(n.search.text, KINDS[at % #KINDS + 1]))
   end,
   t = function(self)
-    local s = stack(self)
-    while #s > 1 do s[#s] = nil end
-    push(self, tracks_node("Queue", function() return copy(P.queue) end, { live = true, queue = true, sel = math.max(1, P.index) }))
+    self.cache.stack = nil
+    push(self, queue_node())
   end,
   r = function(self)
     local n = top(self)
-    if n.load and not n.live then
+    if n.kind == "login" then
+      n.codes = 0
+      fetch_login(self, n)
+    elseif n.load and not n.live then
       n.items, n.err = nil, nil
       load(self, n)
     end
@@ -569,7 +716,10 @@ KEYS = {
   ["?"] = function(self) self.cache.helping = true self:redraw() end,
   q = function(self) self:close() end,
 }
-KEYS.page_up, KEYS.page_down, KEYS["return"] = KEYS.pageup, KEYS.pagedown, KEYS.enter
+for other, name in pairs { down = "j", up = "k", left = "h", right = "l", backspace = "esc", ["+"] = "=",
+  page_up = "pageup", page_down = "pagedown", ["return"] = "enter" } do
+  KEYS[other] = KEYS[name]
+end
 
 local function key(self, ev)
   local c = self.cache
@@ -596,7 +746,7 @@ local function mouse(self, ev)
     return P.seek_to(P.dur() * (ev.x - c.bar.x) / math.max(1, c.bar.n - 1))
   end
   if ev.y == g.now then return P.toggle() end
-  local row, col = ev.y - g.list_y, math.floor((ev.x - g.margin - 1) / g.cw)
+  local row, col = ev.y - g.list_y, math.floor((ev.x - g.x) / g.cw)
   if row < 0 or row >= g.list_h or col < 0 or col >= g.cols then return end
   local i = (n.top + row) * g.cols + col + 1
   if not items_of(n)[i] then return end
@@ -613,22 +763,30 @@ local function status()
   return {
     state = P.state(), track = t and { id = t.id, name = t.name, artists = t.artists } or nil,
     pos = math.floor(P.pos() * 10) / 10, dur = P.dur(), volume = P.volume, mode = P.mode,
-    index = P.index, queue = #P.queue, liked = #P.liked, note = P.note,
+    index = P.index, queue = #P.queue, liked = #P.liked, note = P.note, user = api.user and api.user.name or nil,
   }
+end
+
+-- 做完一件事再报一次状态
+local function then_status(fn)
+  return function(_, args)
+    fn(args)
+    return status()
+  end
 end
 
 local methods = {
   status = { description = "Say what is playing, where it is in the song, the volume, the play mode and the size of the queue", run = status },
-  toggle = { title = "Play or Pause", description = "Pause the music, or resume it", run = function() P.toggle() return status() end },
-  next = { title = "Next Song", description = "Play the next song in the queue", run = function() P.next() return status() end },
-  previous = { title = "Previous Song", description = "Go back to the start of the song, or to the previous song", run = function() P.prev() return status() end },
-  stop = { title = "Stop Playing", description = "Stop the music", run = function() P.stop() return status() end },
+  toggle = { title = "Play or Pause", description = "Pause the music, or resume it", run = then_status(P.toggle) },
+  next = { title = "Next Song", description = "Play the next song in the queue", run = then_status(P.next) },
+  previous = { title = "Previous Song", description = "Go back to the start of the song, or to the previous song", run = then_status(P.prev) },
+  stop = { title = "Stop Playing", description = "Stop the music", run = then_status(P.stop) },
   volume = { args = { value = "number" }, description = "Set the volume, from 0 to 100",
-    run = function(_, args) P.set_volume(args.value / 100) return status() end },
+    run = then_status(function(args) P.set_volume(args.value / 100) end) },
   seek = { args = { to = "number" }, description = "Jump to a position in the song, in seconds",
-    run = function(_, args) P.seek_to(args.to) return status() end },
+    run = then_status(function(args) P.seek_to(args.to) end) },
   mode = { title = "Change Play Mode", description = "Switch between playing in order, repeating the queue, repeating one song and shuffle",
-    run = function() P.cycle_mode() return status() end },
+    run = then_status(P.cycle_mode) },
   like = { title = "Like Song", description = "Like the song that is playing, or unlike it",
     run = function() return { liked = P.like(P.track) or false } end },
   search = { title = "Search Music", args = { text = "string?", kind = "string?" },
@@ -644,7 +802,7 @@ local methods = {
       self:redraw()
       return { ok = true }
     end },
-  open = { description = "Open the selected menu, or play the selected song", run = function(self) return activate(self) end },
+  open = { description = "Open the selected menu, or play the selected song", run = activate },
   back = { description = "Go back one menu", run = function(self) back(self) return { ok = true } end },
   view = { description = "Say which menu is showing, its items and which one is selected",
     run = function(self)
@@ -654,7 +812,7 @@ local methods = {
         if i <= 200 then items[i] = { label = item.label or item.name, id = item.id, artists = item.artists } end
       end
       return { path = rex.json.array(path), kind = n.kind, items = rex.json.array(items), selected = n.sel,
-        loading = n.loading or false, error = n.err }
+        loading = n.loading or false, error = n.err, sign_in = n.kind == "login" and n.qr and n.state or nil }
     end },
 }
 
@@ -665,14 +823,22 @@ rex.block_type {
   create = function(self)
     P.views[self.id] = self
     self:set_title(NAME)
-    -- 进度条和歌词要动：有歌在放时每半秒重画一次
+    -- 有登录凭据但还不知道是谁（用的是 cookie 文件，或者状态文件丢了）：问一次
+    if not api.user and api.has_session() then
+      self:after(0, function()
+        if api.account() then P.save() end
+        self:redraw()
+      end)
+    end
+    -- 进度条和歌词要动：有歌在放时每半秒重画一次。标签页的标题跟着歌名走
     self:every(0.5, function()
       local title = P.track and ("♪ " .. fit(clean(P.track.name), 24)) or NAME
       if self.cache.title ~= title then
         self.cache.title = title
         self:set_title(title)
       end
-      if P.track or self.cache.msg then self:redraw() end
+      -- 没歌在放时，播放器说的那句话到时间也要擦掉
+      if P.track or (P.note and rex.time.now() - (P.note_at or 0) < 7) then self:redraw() end
     end)
   end,
   close = function(self) P.views[self.id] = nil end,

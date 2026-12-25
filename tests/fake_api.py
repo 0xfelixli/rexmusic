@@ -34,14 +34,41 @@ class Handler(BaseHTTPRequestHandler):
             f.write(u.path + " " + json.dumps(q, ensure_ascii=False) + "\n")
         if os.path.exists(os.path.join(DIR, "down")):
             self.send_response(500); self.end_headers(); return
+        self.cookies = []
+        self.signed_in = "MUSIC_U=fake-session" in (self.headers.get("Cookie") or "") and not os.path.exists(os.path.join(DIR, "session_expired"))
         body = self.answer(u.path, q)
         data = json.dumps(body).encode()
         self.send_response(200)
+        for c in self.cookies: self.send_header("Set-Cookie", c)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
     def answer(self, path, q):
+        # 扫码登录：目录里放 qr_scanned / qr_confirmed / qr_expired 文件来假装手机上的动作
+        if path == "/api/login/qrcode/unikey":
+            n = len([l for l in open(os.path.join(DIR, "requests.log")) if l.startswith("/api/login/qrcode/unikey")])
+            return {"code": 200, "unikey": "test-key-%d" % n}
+        if path == "/api/login/qrcode/client/login":
+            def has(name): return os.path.exists(os.path.join(DIR, name))
+            if has("qr_expired"):
+                os.remove(os.path.join(DIR, "qr_expired"))
+                return {"code": 800, "message": "expired"}
+            if has("qr_confirmed"):
+                self.cookies.append("MUSIC_U=fake-session; Path=/; HttpOnly")
+                return {"code": 803, "message": "ok"}
+            return {"code": 802 if has("qr_scanned") else 801}
+        if path == "/api/nuser/account/get":
+            return {"code": 200, "profile": {"userId": 42, "nickname": "Tester"} if self.signed_in else None}
+        if path == "/api/logout":
+            self.cookies.append("MUSIC_U=; Path=/; Max-Age=0")
+            return {"code": 200}
+        if path == "/api/user/playlist":
+            if not self.signed_in: return {"code": 301}
+            return {"code": 200, "playlist": [{"id": 1, "name": "My Favourites", "trackCount": 7}, {"id": 2, "name": "Long List", "trackCount": 60}]}
+        if path == "/api/v3/discovery/recommend/songs":
+            if not self.signed_in: return {"code": 301}
+            return {"code": 200, "data": {"dailySongs": SONGS[:2]}}
         if path == "/api/toplist":
             return {"code": 200, "list": [{"id": i, "name": n, "updateFrequency": "daily", "trackCount": len(s)} for i, (n, s) in PLAYLISTS.items()]}
         if path in ("/api/personalized/playlist",):
@@ -68,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.exists(os.path.join(DIR, "slow")): time.sleep(1.5)
             i = int(json.loads(q.get("ids", "[0]"))[0])
             url = "file://" + TONE
-            if i == 103: url = None
+            if i == 103 and not self.signed_in: url = None  # 会员歌曲：登录了才给地址
             if i == 105: url = "file:///nonexistent/broken.mp3"
             return {"code": 200, "data": [{"id": i, "url": url, "br": 320000, "type": "mp3"}]}
         if path == "/api/song/lyric":
