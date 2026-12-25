@@ -5,6 +5,7 @@ local api = require("rexmusic.api")
 local lyrics = require("rexmusic.lyrics")
 
 local engine = require("rexmusic.engine")
+local settings = rex.settings or {}
 local DIR, mkdir = engine.dir, engine.mkdir
 local IPC = DIR .. "/engine"
 local STATE = DIR .. "/state.json"
@@ -12,11 +13,17 @@ local STATE = DIR .. "/state.json"
 local P = {
   queue = {}, index = 0,   -- 播放队列和现在是第几首
   mode = "order",          -- order 放完停，loop 列表循环，one 单曲循环，shuffle 随机
+  fm = false,              -- 在放私人 FM：队列由服务一批批给，放完了再要，不看 mode
+  source = nil,            -- 队列是从哪个歌单来的（歌单 id），上报听歌记录时用
+  level = "exhigh",        -- 想要的音质，api.LEVELS 里的 name
   volume = 0.8,
-  liked = {}, history = {}, saved = {}, -- 收藏的歌、最近播放、存下的歌单 { id, name }
+  liked = {}, history = {}, saved = {}, -- 没登录时收藏的歌、最近播放、存下的歌单 { id, name }
+  account = nil,           -- 登录后：账号里收藏了哪些歌 { [id] = true }。还没问到是 nil
+  heard = 0,               -- 现在这首真的听了几秒
   track = nil,             -- 现在这首
   status = {},             -- 播放进程最近报的状态
   lines = nil,             -- 现在这首的歌词
+  cover = nil,             -- 现在这首的封面：{ px = 像素, accent = 从封面里挑的一个鲜艳的颜色 }
   note = nil,              -- 要给人看的一句话（出错、跳过了哪首）
   views = {},              -- 开着的窗格，状态变了要重画
 }
@@ -30,7 +37,7 @@ local now = rex.time.now
 local function slim(t)
   if type(t) ~= "table" or type(t.id) ~= "string" or type(t.name) ~= "string" then return nil end
   return { id = t.id, name = t.name, artists = tostring(t.artists or ""), album = tostring(t.album or ""),
-    dur = tonumber(t.dur) or 0, fee = tonumber(t.fee) or 0 }
+    dur = tonumber(t.dur) or 0, fee = tonumber(t.fee) or 0, pic = type(t.pic) == "string" and t.pic or nil }
 end
 
 local function slim_list(list, limit)
@@ -52,6 +59,11 @@ do
     for _, m in ipairs(MODES) do
       if saved.mode == m then P.mode = m end
     end
+    for _, l in ipairs(api.LEVELS) do
+      if saved.level == l.name then P.level = l.name end
+    end
+    P.fm = saved.fm == true
+    P.source = type(saved.source) == "string" and saved.source or nil
     P.volume = math.max(0, math.min(1, tonumber(saved.volume) or 0.8))
     -- 登录的是谁。真正的登录凭据在 api.lua 管的 cookie 文件里；那个文件没了，这里记的也不算数
     local u = saved.user
@@ -76,7 +88,7 @@ function P.save()
     if not file then return rex.log("warn", "rexmusic: cannot write " .. tmp) end
     local list = function(l) return #l > 0 and l or rex.json.array({}) end
     local ok = file:write(rex.json.encode({
-      queue = list(P.queue), index = P.index, mode = P.mode, volume = P.volume,
+      queue = list(P.queue), index = P.index, mode = P.mode, volume = P.volume, level = P.level, fm = P.fm, source = P.source,
       liked = list(P.liked), history = list(P.history), saved = list(P.saved), user = api.user,
     }))
     if not file:close() or not ok then return rex.log("warn", "rexmusic: could not finish writing " .. tmp) end
@@ -103,12 +115,12 @@ local function fresh(st)
   return st and type(st.ts) == "number" and now() - st.ts < 2.5
 end
 
--- 播放进程真的还在：状态是新的，而且那个进程号还活着（刚被杀掉的头一两秒，状态文件看着还是新的）
+-- 播放进程真的还在：状态是新的，而且那个进程号还活着（刚被杀掉的头一两秒，状态文件看着还是新的）。在就返回它的状态
 local function alive()
   local st = read_status()
-  if not fresh(st) or type(st.pid) ~= "number" then return false end
+  if not fresh(st) or type(st.pid) ~= "number" then return nil end
   local r = rex.exec({ "/bin/kill", "-0", string.format("%.0f", st.pid) }, { timeout = 5 })
-  return r ~= nil and r.ok == true
+  return r ~= nil and r.ok == true and st or nil
 end
 
 local function touch()
@@ -117,24 +129,6 @@ local function touch()
     file:write(tostring(os.time()))
     file:close()
   end
-end
-
--- 让播放进程跑着。已经在跑就什么都不做
-local function ensure()
-  if not rex.fs.exists(IPC .. "/q") then mkdir(IPC .. "/q") end
-  touch()
-  if alive() then return true end
-  local argv, err = engine.argv()
-  if not argv then return nil, err end
-  argv[#argv + 1] = "--dir"
-  argv[#argv + 1] = IPC
-  local r, run_err = rex.exec(argv, { timeout = 15 })
-  if not r or not r.ok then return nil, "Could not start the audio engine: " .. tostring(run_err or r.stderr) end
-  for _ = 1, 30 do
-    if fresh(read_status()) then return true end
-    rex.sleep(0.1)
-  end
-  return nil, "The audio engine did not start"
 end
 
 -- 给播放进程一条命令：q/ 里一个文件一条，文件名是序号，它按序号处理。连着发几条也不会互相盖掉
@@ -152,6 +146,35 @@ local function send(op, fields)
   os.rename(tmp, IPC .. "/q/" .. name .. ".json")
   sent_at = now()
   return true
+end
+
+-- 让播放进程跑着。已经在跑就什么都不做；在跑的是插件更新之前的那一份，就让它退出、换新的（只在要放下一首时才会走到这）
+local function ensure()
+  if not rex.fs.exists(IPC .. "/q") then mkdir(IPC .. "/q") end
+  touch()
+  local argv, err = engine.argv()
+  if not argv then return nil, err end
+  local old = alive()
+  if old and old.bin == argv[1] then return true end
+  if old then
+    send("quit")
+    for _ = 1, 30 do
+      if not alive() then break end
+      rex.sleep(0.1)
+    end
+  end
+  argv[#argv + 1] = "--dir"
+  argv[#argv + 1] = IPC
+  -- settings.media_keys = false：不向系统登记「正在播放」，不接媒体键
+  if settings.media_keys == false then argv[#argv + 1] = "--no-media" end
+  local r, run_err = rex.exec(argv, { timeout = 15 })
+  if not r or not r.ok then return nil, "Could not start the audio engine: " .. tostring(run_err or r.stderr) end
+  for _ = 1, 30 do
+    local st = read_status()
+    if fresh(st) and (not old or st.pid ~= old.pid) then return true end
+    rex.sleep(0.1)
+  end
+  return nil, "The audio engine did not start"
 end
 
 -- ---------- 现在放到哪 ----------
@@ -179,7 +202,9 @@ function P.state()
   return "idle"
 end
 
+-- 登录了看账号里的收藏，没登录看本机存的
 function P.is_liked(id)
+  if api.user and P.account then return P.account[id] == true end
   for _, t in ipairs(P.liked) do
     if t.id == id then return true end
   end
@@ -189,11 +214,21 @@ end
 -- ---------- 播放 ----------
 
 local function clear()
-  P.track, P.status, P.lines, P.broken = nil, {}, nil, nil
+  P.track, P.status, P.lines, P.cover, P.broken = nil, {}, nil, nil, nil
+end
+
+-- 一首歌听完或者被换掉了：登录了就告诉服务听了它多久（听歌记录和推荐靠这个）。只听了几秒的不算。
+-- settings.report_plays = false 可以关掉
+local function finish()
+  local t, secs, source = P.track, P.heard, P.source
+  P.heard = 0
+  if not t or secs < 5 or not api.user or settings.report_plays == false then return end
+  rex.after(0, function() api.scrobble(t.id, source, secs) end)
 end
 
 -- 不放了：让播放进程也停下，别留着上一首的声音
 local function halt()
+  finish()
   if fresh(read_status()) then send("stop") end
   clear()
 end
@@ -212,10 +247,36 @@ local function remember(t)
   P.history = list
 end
 
--- 下一首是第几个。manual：是人按的「下一首」（单曲循环时也要换歌）。没有下一首返回 nil
-local function following(step, manual)
+-- 私人 FM：再要几首接在队列后面。听过的只留最近 30 首
+local function fm_fill()
+  local more = api.fm()
+  if not more then return false end
+  local have, added = {}, 0
+  for _, t in ipairs(P.queue) do have[t.id] = true end
+  for _, t in ipairs(more) do
+    if not have[t.id] then
+      P.queue[#P.queue + 1] = slim(t)
+      added = added + 1
+    end
+  end
+  while P.index > 31 do
+    table.remove(P.queue, 1)
+    P.index = P.index - 1
+  end
+  P.save()
+  return added > 0
+end
+
+-- 下一首是第几个。manual：是人按的「下一首」（单曲循环时也要换歌）。没有下一首返回 nil。
+-- peek：只是看一眼（画的时候用），不去联网要歌
+local function following(step, manual, peek)
+  if #P.queue == 0 then return nil end
+  if P.fm then
+    if P.index + step > #P.queue and not peek then fm_fill() end
+    local i = P.index + step
+    return i >= 1 and i <= #P.queue and i or nil
+  end
   local n = #P.queue
-  if n == 0 then return nil end
   if P.mode == "one" and not manual then return P.index end
   if P.mode == "shuffle" and n > 1 then
     local i = P.index
@@ -228,15 +289,56 @@ local function following(step, manual)
   return i
 end
 
--- 歌词晚一步取（下一个回调里），先让声音出来。取回来时已经换歌了就不要了
-local function fetch_lyrics(t)
+local COVER = 48 -- 封面缩成 48×48 个像素存着，画的时候再按地方大小合并
+
+-- 从封面里挑一个最鲜艳的颜色，调亮到在深色背景上看得清。整张图都是灰的就没有
+local function accent_of(px)
+  local best, score = nil, 0
+  for _, row in ipairs(px) do
+    for _, c in ipairs(row) do
+      local hi, lo = math.max(c[1], c[2], c[3]), math.min(c[1], c[2], c[3])
+      local vivid = hi > 0 and (hi - lo) / hi * hi or 0
+      if vivid > score then best, score = c, vivid end
+    end
+  end
+  if not best or score < 60 then return nil end
+  local k = 235 / math.max(best[1], best[2], best[3])
+  return string.format("#%02x%02x%02x", math.min(255, math.floor(best[1] * k)), math.min(255, math.floor(best[2] * k)),
+    math.min(255, math.floor(best[3] * k)))
+end
+
+-- 歌词和封面晚一步取（下一个回调里），先让声音出来。取回来时已经换歌了就不要了
+local function fetch_extras(t)
   rex.after(0, function()
     local l = api.lyric(t.id)
-    if P.track == t then
-      P.lines = l and lyrics.parse(l.lrc, l.tr) or {}
+    if P.track ~= t then return end
+    P.lines = l and lyrics.parse(l.lrc, l.tr) or {}
+    P.changed()
+    local url = t.pic or api.cover_url(t.id)
+    -- 图床认 param=宽y高，让它先缩小，下载就快
+    if url and url:find("^https?://") then url = url .. "?param=96y96" end
+    local px = url and engine.cover(url, COVER)
+    if P.track == t and px then
+      P.cover = { px = px, accent = accent_of(px) }
       P.changed()
     end
   end)
+end
+
+-- 接下来放哪首（只是看一眼，不动队列）。随机播放时不知道，返回 nil
+function P.upcoming()
+  if (P.mode == "shuffle" and not P.fm) or not P.track then return nil end
+  local i = following(1, false, true)
+  return i and i ~= P.index and P.queue[i] or nil
+end
+
+-- 实际拿到的音质，给人看的：mp3 只说码率（320k），别的格式带上名字（FLAC 1411k）
+local function quality(info)
+  if type(info) ~= "table" then return nil end
+  local rate = info.br and info.br > 0 and math.floor(info.br / 1000 + 0.5) .. "k" or nil
+  local kind = type(info.kind) == "string" and info.kind:lower() or "mp3"
+  if kind ~= "mp3" then return kind:upper() .. (rate and " " .. rate or "") end
+  return rate
 end
 
 -- 放队列里的第 i 首。opts：step 这首放不了时往哪边找下一首（1、-1，0 是不找），manual 是不是人按的，
@@ -247,29 +349,42 @@ function P.start(i, opts)
   opts = opts or {}
   local step, tried = opts.step or 1, 0
   touch()
+  if not opts.at then finish() end
   while true do
     local t = P.queue[i]
     if not t then return nil end
-    P.index, P.track, P.lines, P.starting, P.broken = i, t, nil, true, nil
+    if P.track ~= t then P.lines, P.cover = nil, nil end
+    P.index, P.track, P.starting, P.broken = i, t, true, nil
     P.status = { state = "loading", pos = opts.at or 0, dur = t.dur, ts = now(), id = t.id }
     if not opts.at then P.retried = nil end
     P.changed()
-    local url, info, why = api.url(t.id)
+    local url, info, why = api.url(t.id, P.level)
     if not url and why == "network" then
       rex.sleep(1)
       touch()
-      url, info, why = api.url(t.id)
+      url, info, why = api.url(t.id, P.level)
     end
     local ok, err
     if url then ok, err = ensure() end
     if url and ok then
-      send("play", { url = url, id = t.id, volume = P.volume, pos = opts.at })
+      -- 歌名、封面这些是给系统的「正在播放」看的
+      send("play", { url = url, id = t.id, volume = P.volume, pos = opts.at, name = t.name, artists = t.artists, album = t.album,
+        dur = t.dur, liked = P.is_liked(t.id), pic = t.pic and t.pic:find("^https?://") and t.pic .. "?param=300y300" or t.pic })
       P.starting, t.unavailable = nil, nil
-      P.quality = type(info) == "table" and info.br and math.floor(info.br / 1000) .. "k" or nil
+      P.quality = quality(info)
       remember(t)
       P.save()
       P.changed()
-      fetch_lyrics(t)
+      fetch_extras(t)
+      -- 私人 FM 放到最后一首了：先把后面的要来
+      if P.fm and i >= #P.queue then
+        rex.after(0, function()
+          if P.fm and P.index >= #P.queue then
+            fm_fill()
+            P.changed()
+          end
+        end)
+      end
       return true
     end
     P.starting = nil
@@ -292,10 +407,48 @@ function P.start(i, opts)
   end
 end
 
--- 换一个队列，从第 i 首开始放
-function P.play_list(tracks, i)
-  P.queue = slim_list(tracks, 1000)
+-- 换一个队列，从第 i 首开始放。source：这些歌是哪个歌单里的（歌单 id）
+function P.play_list(tracks, i, source)
+  finish()
+  P.queue, P.fm, P.source = slim_list(tracks, 1000), false, source
   return P.start(math.max(1, math.min(#P.queue, i or 1)), { manual = true })
+end
+
+-- 开始放私人 FM（要登录）。失败返回 nil、原因、301（登录失效）
+function P.play_fm()
+  local list, err, code = api.fm()
+  if not list or #list == 0 then return nil, err or "Private FM has nothing to play right now", code end
+  finish()
+  P.queue, P.fm, P.source = slim_list(list, 1000), true, nil
+  return P.start(1, { manual = true })
+end
+
+-- 私人 FM 里：这首以后不要再放，换下一首
+function P.trash()
+  local t = P.track
+  if not (P.fm and t) then return nil, "This only works while Private FM is playing" end
+  local ok, err = api.fm_trash(t.id)
+  if not ok then return nil, "Could not bin " .. t.name .. ": " .. tostring(err) end
+  P.heard = 0
+  table.remove(P.queue, P.index)
+  P.index = P.index - 1
+  local i = following(1, true)
+  if i then P.start(i, { manual = true }) else halt() end
+  P.changed()
+  return t
+end
+
+-- 心动模式：从 t 这首出发，服务从你喜欢的歌里接着挑相近的，换成队列放
+function P.heartbeat(t)
+  if not api.user then return nil, "Sign in to use heartbeat mode" end
+  local pid, err = api.liked_playlist()
+  if not pid then return nil, err end
+  local list, why = api.heartbeat(t.id, pid)
+  if not list then return nil, why end
+  if #list == 0 then return nil, "The service has no heartbeat songs for " .. t.name end
+  table.insert(list, 1, t)
+  P.play_list(list, 1, pid)
+  return #list - 1
 end
 
 -- 排到现在这首后面
@@ -342,7 +495,7 @@ end
 function P.next()
   local i = following(1, true)
   if i then return P.start(i, { manual = true }) end
-  say("The queue is empty")
+  say(#P.queue == 0 and "The queue is empty" or "No more songs")
 end
 
 function P.prev()
@@ -350,7 +503,7 @@ function P.prev()
   if P.track and P.pos() > 5 then return P.seek_to(0) end
   local i = following(-1, true)
   if i then return P.start(i, { step = -1, manual = true }) end
-  say("The queue is empty")
+  say(#P.queue == 0 and "The queue is empty" or "This is the first song")
 end
 
 function P.seek_to(pos)
@@ -384,8 +537,58 @@ function P.cycle_mode()
   return P.mode
 end
 
+-- 换一档音质。正在放的这首从现在的位置用新的音质接着放；暂停着的等按空格时再换
+function P.cycle_level()
+  for i, l in ipairs(api.LEVELS) do
+    if l.name == P.level then
+      P.level = api.LEVELS[i % #api.LEVELS + 1].name
+      break
+    end
+  end
+  P.save()
+  local st = P.state()
+  if st == "playing" or st == "loading" then
+    P.start(P.index, { step = 0, at = P.pos() })
+  elseif st == "paused" then
+    P.broken = true
+  end
+  P.changed()
+  return P.level
+end
+
+-- 登录后把账号里的收藏问回来（晚一步，不挡着别的）；没登录就把记着的忘掉
+function P.sync_likes()
+  if not api.user then
+    P.account = nil
+    return
+  end
+  rex.after(0, function()
+    local set = api.liked_ids()
+    if set and api.user then
+      P.account = set
+      P.changed()
+    end
+  end)
+end
+
+-- 收藏或者取消收藏。登录了改的是账号里的「我喜欢的音乐」，没登录存在本机。
+-- 返回现在是不是收藏着；没改成再多返回一句原因
 function P.like(t)
   if not t then return nil end
+  if api.user then
+    if not P.account then
+      local set, err = api.liked_ids()
+      if not set then return false, "Could not read your liked songs: " .. tostring(err) end
+      P.account = set
+    end
+    local want = not P.is_liked(t.id)
+    local ok, err = api.like(t.id, want)
+    if not ok then return not want, "Could not " .. (want and "like " or "unlike ") .. t.name .. ": " .. tostring(err) end
+    P.account[t.id] = want or nil
+    if P.track and P.track.id == t.id and fresh(read_status()) then send("liked", { value = want }) end
+    P.changed()
+    return want
+  end
   if P.is_liked(t.id) then
     local kept = {}
     for _, old in ipairs(P.liked) do
@@ -428,8 +631,40 @@ end
 
 -- 每半秒：读播放进程的状态；一首放完了接下一首；出错了重连或者换下一首。
 -- 有歌在放或暂停着，就隔两秒碰一下 alive，播放进程靠它知道插件还在
-local beat = 0
+local beat, ticked = 0, 0
+local seen = { pid = nil, n = 0 } -- 播放进程报上来的事，处理到第几条了
+
+-- 媒体键、控制中心来的换歌和收藏（暂停、继续播放进程自己就办了）。返回有没有办了什么
+local function remote_events(st)
+  if type(st.events) ~= "table" then return false end
+  if seen.pid ~= st.pid then seen.pid, seen.n = st.pid, 0 end
+  local did = false
+  for _, e in ipairs(st.events) do
+    local n = type(e) == "table" and tonumber(e.n) or 0
+    if n > seen.n then
+      seen.n = n
+      -- 插件重启之前的旧事不算
+      if now() - (tonumber(e.ts) or 0) < 5 then
+        did = true
+        if e.name == "next" then
+          P.next()
+        elseif e.name == "previous" then
+          P.prev()
+        elseif e.name == "toggle" then
+          P.toggle()
+        elseif e.name == "like" and P.track then
+          local liked, err = P.like(P.track)
+          say(err or ((liked and "Liked: " or "Unliked: ") .. P.track.name), err ~= nil)
+        end
+      end
+    end
+  end
+  return did
+end
+
 function P.tick()
+  local last = ticked
+  ticked = now()
   if not P.track then return end
   beat = beat + 1
   if beat % 4 == 0 then touch() end
@@ -440,6 +675,7 @@ function P.tick()
     if active then recover("the audio engine stopped") end
     return
   end
+  if remote_events(st) then return end
   if st.id ~= P.track.id then
     -- 让它放这首已经好几秒了，它报的还是别的歌：命令没到，重来
     if active and now() - sent_at > 4 then recover("the audio engine did not start the song") end
@@ -456,6 +692,7 @@ function P.tick()
   P.status = st
   if st.state == "playing" then
     P.failures = 0
+    if before.state == "playing" then P.heard = P.heard + math.min(1, ticked - last) end
     -- 重连之后好好放了一阵，下次再断还可以再重连
     if P.retried and now() - (P.retried_at or 0) > 8 then P.retried = nil end
   elseif st.state == "ended" then
@@ -480,11 +717,18 @@ rex.every(0.5, P.tick)
 do
   local st = read_status()
   local t = P.queue[P.index]
-  if fresh(st) and t and st.id == t.id and (st.state == "playing" or st.state == "paused" or st.state == "loading") then
+  -- 重启的那一两秒里歌正好放完了（ended）也要认：接下来的 tick 会去放下一首，不然音乐就停在这了
+  if fresh(st) and t and st.id == t.id and (st.state == "playing" or st.state == "paused" or st.state == "loading" or st.state == "ended") then
     P.track, P.status = t, st
     seq = math.max(seq, math.floor(tonumber(st.seq) or 0))
-    fetch_lyrics(t)
+    fetch_extras(t)
+  end
+  -- 重启之前的媒体键不再算一遍
+  if st and type(st.events) == "table" then
+    seen.pid = st.pid
+    for _, e in ipairs(st.events) do seen.n = math.max(seen.n, type(e) == "table" and tonumber(e.n) or 0) end
   end
 end
+P.sync_likes()
 
 return P

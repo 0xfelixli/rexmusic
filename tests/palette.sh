@@ -5,7 +5,7 @@ start_server
 players() { rex api call session.list_blocks "{\"session_id\":\"$SID\"}" | jq -r '[.blocks[] | select(.flavor == "felix.rexmusic.player" and .placement == "placed")] | length'; }
 hidden() { rex api call session.list_blocks "{\"session_id\":\"$SID\"}" | jq -r '[.blocks[] | select(.flavor == "felix.rexmusic.player" and .placement != "placed")] | length'; }
 
-for a in rexmusic_panel rexmusic_tab rexmusic_toggle rexmusic_next rexmusic_previous rexmusic_like; do
+for a in rexmusic_panel rexmusic_tab rexmusic_toggle rexmusic_next rexmusic_previous rexmusic_like rexmusic_fm rexmusic_quality; do
   rex actions | grep -q "$a" || fail "the action $a is not offered"
 done
 

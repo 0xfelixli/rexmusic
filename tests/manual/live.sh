@@ -23,8 +23,15 @@ playing() { [ "$(st .state)" = playing ] && [ "$(st '.pos > 1')" = true ]; }
 n=0; until playing; do n=$((n + 1)); [ $n -gt 90 ] && fail "nothing played"; sleep 0.5; done
 echo "playing: $(st '.track.name + " - " + .track.artists')  at $(st .pos)s of $(st .dur)s"
 ls "$DATA/bin" | grep -q engine- || fail "the plugin did not build the engine"
-sleep 2
+wait_for "the cover never arrived" is .cover true
+key n
+sleep 1
 screen
+# 真的封面不会只有一两种颜色
+colours=$(rex capture -s "$SID" -b "$PLAYER" --format=vt | grep -o '38;2;[0-9]*;[0-9]*;[0-9]*' | sort -u | wc -l | tr -d ' ')
+echo "colours in the cover: $colours"
+[ "$colours" -gt 20 ] || fail "the cover looks empty"
+key n
 key "]"
 moved() { [ "$(st .index)" != 1 ] && playing; }
 n=0; until moved; do n=$((n + 1)); [ $n -gt 60 ] && fail "next did nothing"; sleep 0.5; done

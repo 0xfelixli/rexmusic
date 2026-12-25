@@ -5,7 +5,7 @@
   <key>CFBundleIdentifier</key>
   <string>felix.rexmusic.engine</string>
   <key>CFBundleName</key>
-  <string>RexMusic Engine</string>
+  <string>RexMusic</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsArbitraryLoads</key>

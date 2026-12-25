@@ -11,8 +11,16 @@ SID="" PLAYER="" SERVER="" API=""
 SETTINGS=${SETTINGS:-}
 DATA="$TMP/data"
 SILENT='{"volume":0}'
+# 加密请求用的密钥固定下来，假的音乐服务才解得开（真的服务用的是每次随机的）
+KEY=k3Yf0rT3st1ng0nL
 
 rex() { env -i HOME="$HOME" PATH="/usr/bin:/bin" "$REX" -S "$SOCK" "$@"; }
+# 假装已经登录（在 start_server 之前调）：存好的 cookie 和状态文件里记的人
+seed_session() {
+  mkdir -p "$DATA"
+  printf '# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tMUSIC_U\tfake-session\n127.0.0.1\tFALSE\t/\tFALSE\t0\t__csrf\tfake-csrf\n' >"$DATA/cookies.txt"
+  SEED=${SEED:-'{"volume":0,"user":{"id":"42","name":"Tester"}}'}
+}
 cleanup() {
   {
     [ -n "$SERVER" ] && kill $SERVER
@@ -59,7 +67,7 @@ engine() {
 }
 
 start_api() {
-  python3 "$ROOT/tests/fake_api.py" "$TMP" &
+  REXMUSIC_TEST_KEY=$KEY python3 "$ROOT/tests/fake_api.py" "$TMP" &
   API=$!
   wait_for "the fake music service never started" test -s "$TMP/port"
   PORT=$(cat "$TMP/port")
@@ -72,18 +80,24 @@ start_server() {
   ln -s "$ROOT" "$TMP/config/rexmusic"
   if [ -n "${LIVE:-}" ]; then
     base="" # 真的音乐服务，播放进程也由插件自己编
+    KEY=""
   else
     [ -n "$API" ] || start_api
     ENGINE=${ENGINE:-$(engine)}
     base="api = \"http://127.0.0.1:$PORT\", engine = { \"$ENGINE\" },"
   fi
-  echo "rex.plugin{ name = \"rexmusic\", module = \"rexmusic\", settings = { state = \"$DATA\", $base $SETTINGS } }
+  # media_keys = false：测试里的播放进程不向系统登记「正在播放」，不抢正在用的那台机器的媒体键
+  echo "rex.plugin{ name = \"rexmusic\", module = \"rexmusic\", settings = { state = \"$DATA\", media_keys = false, $base $SETTINGS } }
 require(\"rexmusic.config\") {}" >"$TMP/config/init.lua"
-  env -i HOME="$HOME" PATH="/usr/bin:/bin" "$REX" server run --listen "$SOCK" --state-dir "$TMP/state" \
-    --config "$TMP/config/init.lua" >"$TMP/log" 2>&1 &
+  run_server
+  SID=$(rex new work --json | jq -r .session_id)
+}
+# 起 Rex server（配置已经写好）。测试里把它杀掉再起一次，就是「Rex 重启了」
+run_server() {
+  env -i HOME="$HOME" PATH="/usr/bin:/bin" REXMUSIC_TEST_KEY="$KEY" "$REX" server run --listen "$SOCK" --state-dir "$TMP/state" \
+    --config "$TMP/config/init.lua" >>"$TMP/log" 2>&1 &
   SERVER=$!
   wait_for "the plugin never registered its block type" registered
-  SID=$(rex new work --json | jq -r .session_id)
 }
 registered() { rex block types | grep -q felix.rexmusic.player; }
 

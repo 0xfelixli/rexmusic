@@ -67,6 +67,8 @@ return function(keys)
     { "next", "rexmusic_next", "RexMusic: Next Song", "Play the next song in the queue", function(ctx) return ask(ctx, "next") end },
     { "previous", "rexmusic_previous", "RexMusic: Previous Song", "Go back to the previous song", function(ctx) return ask(ctx, "previous") end },
     { "like", "rexmusic_like", "RexMusic: Like Song", "Like the song that is playing, or unlike it", function(ctx) return ask(ctx, "like") end },
+    { "fm", "rexmusic_fm", "RexMusic: Play Private FM", "Play the endless stream picked for you (needs you to be signed in)", function(ctx) return ask(ctx, "fm") end },
+    { "quality", "rexmusic_quality", "RexMusic: Change Sound Quality", "Switch to the next sound quality", function(ctx) return ask(ctx, "quality") end },
   }
   for _, a in ipairs(actions) do
     rex.action { name = a[2], title = a[3], description = a[4], category = "RexMusic", keywords = "rexmusic music song player 音乐 播放器", run = a[5] }

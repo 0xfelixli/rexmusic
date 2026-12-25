@@ -51,18 +51,18 @@ wait_for "the sign-in screen did not open again" viewing .kind login
 touch "$TMP/qr_confirmed"
 wait_for "the sign-in did not finish" signed Tester
 shows "Signed in as Tester" || fail "the sign-in was not announced"
-wait_for "the home menu should have the two personal items and Sign out" home_items 12
+wait_for "the home menu should have the account items and Sign out" home_items 14
 [ "$(view '.items[0].label')" = "Daily recommendations" ] || fail "the first item should be the daily songs"
-[ "$(view '.items[11].label')" = "Sign out" ] || fail "the last item should be Sign out"
+[ "$(view '.items[13].label')" = "Sign out" ] || fail "the last item should be Sign out"
 grep -q MUSIC_U "$JAR" || fail "the session was not saved"
 [ "$(stat -f %Lp "$JAR")" = 600 ] || fail "the cookie file lost its permissions"
 user_saved() { [ "$(saved '.user.name')" = Tester ]; }
 wait_for "who is signed in was not saved" user_saved
 
 # 自己的歌单、每日推荐
-call select '{"index":2}' >/dev/null
+call select '{"index":3}' >/dev/null
 key enter
-wait_for "my playlists did not load" viewing '.items[0].label' "My Favourites"
+wait_for "my playlists did not load" viewing '.items[1].label' "My Favourites"
 key esc
 call select '{"index":1}' >/dev/null
 key enter
@@ -70,7 +70,7 @@ wait_for "the daily songs did not load" viewing '.items | length' 2
 key esc
 
 # 会员歌曲现在能放
-call select '{"index":3}' >/dev/null
+call select '{"index":5}' >/dev/null
 key enter
 wait_for "the charts never loaded" viewing '.items | length' 4
 call select '{"index":1}' >/dev/null
@@ -90,10 +90,10 @@ wait_for "the plugin did not come back" can_open
 size "$PLAYER"
 wait_for "the new player never drew" shows RexMusic
 signed Tester || fail "the sign-in was lost across a plugin restart"
-wait_for "the home menu lost the personal items" home_items 12
+wait_for "the home menu lost the personal items" home_items 14
 
 # 退出：凭据删掉，首页回到 Sign in
-call select '{"index":12}' >/dev/null
+call select '{"index":14}' >/dev/null
 key enter
 wait_for "sign out did nothing" signed nobody
 [ ! -e "$JAR" ] || ! grep -q MUSIC_U "$JAR" || fail "the session was not removed"
@@ -105,7 +105,7 @@ call select '{"index":10}' >/dev/null
 key enter
 wait_for "the second sign-in did not finish" signed Tester
 touch "$TMP/session_expired"
-call select '{"index":2}' >/dev/null
+call select '{"index":3}' >/dev/null
 key enter
 wait_for "an expired sign-in should be reported" shows "sign in"
 key esc
